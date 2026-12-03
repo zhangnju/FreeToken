@@ -3,18 +3,46 @@ top-k); owns the per-layer Compressor/Indexer instances."""
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
+from freetoken.distributed import get_tp_info
+from freetoken.utils import div_even
 from freetoken.kernel.triton.dsv4.fp8_linear import act_quant_fp8_inplace
 from freetoken.kernel.triton.dsv4.norm import rms_norm
+from freetoken.kernel.triton.dsv4.compress_finish import kv_finish
+from freetoken.kernel.triton.dsv4.qnorm_rope import qnorm_rope_inplace
+from freetoken.kernel.triton.dsv4.topk_build import decode_topk_build
 from freetoken.layers import BaseOP, LinearColParallelMerged, LinearReplicated, LinearRowParallel, RMSNorm
 
 from .args import DeepseekV4Args
-from .compress import Compressor, Indexer
+from .compress import Compressor, Indexer, _freqs_real
+from freetoken.kernel.triton.dsv4.rope import rope_decode_pos_inplace
 from .layers import get_compress_topk_idxs, get_window_topk_idxs
 from .ops import apply_rotary_emb, apply_rotary_emb_decode, get_freqs_cis
+
+_FUSED_TOPK = os.environ.get("FREETOKEN_FUSED_TOPK", "1") != "0"
+_MULTI_STREAM = os.environ.get("FREETOKEN_MULTI_STREAM", "0") == "1"  # fork the independent attention branches onto side streams
+_SIDE: dict = {}
+
+
+def _side_streams(device):
+    """The persistent side stream of this device (created on first use, i.e. during the eager warm-up, never inside a capture), returned
+    three times: one side stream is the best fork -- on gfx1201 a HIP graph with three parallel branches runs 2x SLOWER than sequential
+    (156 vs 70 us for a q / kv / compressor-sized layer pattern), while q on the main stream against kv + compressor + indexer on one side
+    stream is ~19% faster (56.5 us)."""
+    key = str(device)
+    st = _SIDE.get(key)
+    if st is None:
+        st = _SIDE[key] = torch.cuda.Stream(device=device)
+    return st, st, st
+
+
+_FUSED_QKV = os.environ.get("FREETOKEN_FUSED_QKV", "1") != "0"  # q norm+rope and kv norm+rope+quant+window write, one launch each
+_FUSED_ROPE = os.environ.get("FREETOKEN_FUSED_ROPE", "1") != "0"  # rope reads its frequencies straight from the table by position
 
 
 class Attention(BaseOP):
@@ -29,12 +57,15 @@ class Attention(BaseOP):
     def __init__(self, layer_id: int, args: DeepseekV4Args, *, quant_config=None, prefix: str = ""):
         self.layer_id = layer_id
         self.dim = args.dim
-        self.n_heads = args.n_heads
+        # Under TP each rank owns n_heads / tp query heads and the matching n_groups / tp output groups (a group is a
+        # contiguous run of heads); the single MQA kv head, the compressor and the indexer are replicated.
+        tp = get_tp_info().size
+        self.n_heads = div_even(args.n_heads, tp)
         self.q_lora_rank = args.q_lora_rank
         self.o_lora_rank = args.o_lora_rank
         self.head_dim = args.head_dim
         self.rope_head_dim = args.rope_head_dim
-        self.n_groups = args.o_groups
+        self.n_groups = div_even(args.o_groups, tp)
         self.window_size = args.window_size
         self.compress_ratio = args.compress_ratios[layer_id]
         self.eps = args.norm_eps
@@ -44,14 +75,14 @@ class Attention(BaseOP):
         # the latent projections are replicated; wq_b shards over heads, wo_b over the output groups
         self.wq_a = LinearReplicated(self.dim, self.q_lora_rank, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_a")
         self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
-        self.wq_b = LinearColParallelMerged(self.q_lora_rank, [self.n_heads * self.head_dim], has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_b")
+        self.wq_b = LinearColParallelMerged(self.q_lora_rank, [args.n_heads * self.head_dim], has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_b")
         self.wkv = LinearReplicated(self.dim, self.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wkv")
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
         # wo_a is one [o_lora_rank, K] matrix per output group, stacked on N and applied as a bmm; the reference dequantizes it to bf16 and so does the reader. Under TP it shards on N by group like wo_b shards on K.
         wo_a_rows = self.n_groups * args.o_lora_rank
         wo_a_k = self.n_heads * self.head_dim // self.n_groups
         self.wo_a = torch.empty(wo_a_rows, wo_a_k, dtype=torch.bfloat16)
-        self.wo_b = LinearRowParallel(self.n_groups * args.o_lora_rank, self.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wo_b")
+        self.wo_b = LinearRowParallel(args.o_groups * args.o_lora_rank, self.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wo_b")
         self.softmax_scale = self.head_dim ** -0.5
 
         if self.compress_ratio:
@@ -87,6 +118,7 @@ class Attention(BaseOP):
         win = self.window_size
         self.P = pool.P
         self._freqs_cis = get_freqs_cis(*self._freqs_params, device)
+        self._freqs_real = _freqs_real(self._freqs_cis) if _FUSED_ROPE else None
         if self.compress_ratio:
             self.compressor.bind_paged(pool, L, self._freqs_cis, device, tier="attn")
             if self.indexer is not None:
@@ -332,6 +364,55 @@ class Attention(BaseOP):
         out = torch.where(valid, blk + offset, -1)
         return out.unsqueeze(0).expand(bsz, -1, -1)
 
+    def _rope(self, x, pos, freqs_t, inverse: bool = False):
+        if self._freqs_real is not None:
+            return rope_decode_pos_inplace(x, self._freqs_real, pos, inverse)
+        return apply_rotary_emb_decode(x, freqs_t, inverse)
+
+    def _kv_tail(self, x, pos, window_slots, freqs_t, B, rd):
+        """The KV head: ``wkv`` projection, then norm + RoPE + FP8 round trip + the window ring write (one launch when fused)."""
+        kv = self.wkv.forward(x)
+        if _FUSED_QKV and self._freqs_real is not None and hasattr(self.attn.pool, "window_pool"):
+            # kv_norm + RoPE + FP8 round trip + the window ring write, one launch (each row's new token to its own window slot, swa_ratio=1)
+            kv_finish(kv.view(B, -1), self.kv_norm.weight, self.kv_norm.eps, self._freqs_real, pos, window_slots,
+                      self.attn.pool.window_pool[self.layer_id], rd)
+        else:
+            kv = self.kv_norm.forward(kv)
+            self._rope(kv[..., -rd:], pos, freqs_t)
+            act_quant_fp8_inplace(kv[..., :-rd], 64)
+            # Persistent window write: each row's new token to its own window slot (swa_ratio=1).
+            self.attn.store_window(kv.view(B, -1), self.layer_id, window_slots)
+
+    def _candidates(self, x, qr, pos, rows, window_slots, prev_window_slots, window_slots_topk, n_cmp_stage):
+        """``(topk_idxs, cmp_counts)``: the window ring slots followed by the compressed GLOBAL rows the indexer (CSA) or block order (HCA)
+        picks, and the live compressed count per row."""
+        B, ratio = x.size(0), self.compress_ratio
+        if self.indexer is not None:
+            # Indexer returns the selected BLOCK indices (offset 0) into [0, n_cmp_stage) or -1.
+            blocks = self.indexer.decode_step(
+                x, qr, pos, 0, prev_window_slots, window_slots, rows, n_cmp_stage, raw_picks=_FUSED_TOPK
+            )  # [B, 1, k] block index or -1 (raw top-k picks when the candidate builder masks them)
+            k_cmp = blocks.shape[-1]
+        else:
+            # Each valid block b is its own pick (column order = block order); invalid -> -1.
+            blocks, k_cmp = None, n_cmp_stage
+        if _FUSED_TOPK:
+            # [window slots | block -> GLOBAL cmp row off the decode SNAPSHOT (rows are local)] and the live count, one launch. Valid
+            # compressed picks are a PREFIX of the list (the ratio-128 layer emits blocks in order, the indexer's top-k sorts its -1 picks
+            # last), so one count per row bounds the sparse kernel's loop, read from DEVICE memory: the captured graph's work tracks the
+            # live position instead of the staged width.
+            return decode_topk_build(
+                window_slots_topk, blocks, k_cmp, self.attn.snapshot(), rows, pos, ratio, mask_valid=self.indexer is not None
+            )
+        valid = (pos + 1) // ratio  # [B] per-row compressed block count
+        if blocks is None:
+            blk = torch.arange(n_cmp_stage, device=x.device)
+            col_valid = blk[None, :] < valid[:, None]  # [B, n_cmp_stage]
+            blocks = torch.where(col_valid, blk[None, :], -1).view(B, 1, n_cmp_stage)
+        compress_idxs = self.attn.blocks_to_global(blocks, ratio, rows=rows)
+        topk_idxs = torch.cat([window_slots_topk, compress_idxs], dim=-1)
+        return topk_idxs, valid.clamp(max=compress_idxs.shape[-1]).to(torch.int32).view(B, 1)
+
     def decode_step(
         self, x: torch.Tensor, pos: torch.Tensor, rows: torch.Tensor, cmp_stage_cap: int,
         wctx=None,
@@ -359,46 +440,49 @@ class Attention(BaseOP):
         if wctx is None:
             wctx = get_global_ctx().batch.attn_metadata.window_ctx(pos, rows)
         window_slots, prev_window_slots, window_slots_topk = wctx
-        freqs_t = self._freqs_cis.index_select(0, pos)  # [B, rd_pairs] (per-layer rope)
+        freqs_t = None if self._freqs_real is not None else self._freqs_cis.index_select(0, pos)  # [B, rd_pairs] (per-layer rope)
+
+        multi = _MULTI_STREAM and x.is_cuda
+        if multi:
+            # q path, KV path, the compressor and the indexer are mutually independent and each is a chain of tiny kernels: fork them onto
+            # side streams (captured as parallel branches of the CUDA graph) and join before the sparse attention. Every tensor a side
+            # stream reads from the main stream (x, qr, pos, the window context) stays referenced until the join, so the allocator cannot
+            # recycle it underneath a branch.
+            main = torch.cuda.current_stream()
+            s_kv, s_cmp, s_idx = _side_streams(device)
+            for st in (s_kv, s_cmp, s_idx):
+                st.wait_stream(main)  # fork: x and the position / window context are ready
+            with torch.cuda.stream(s_kv):
+                self._kv_tail(x, pos, window_slots, freqs_t, B, rd)
+            if ratio:
+                with torch.cuda.stream(s_cmp):
+                    self.compressor.decode_step(x, pos, prev_window_slots, window_slots, rows)
 
         qr = q = self.q_norm.forward(self.wq_a.forward(x))
-        q = self.wq_b.forward(q).unflatten(-1, (self.n_heads, self.head_dim))
-        q = rms_norm(q, None, self.eps)
-        apply_rotary_emb_decode(q[..., -rd:], freqs_t)  # per-row position freqs
-
-        kv = self.wkv.forward(x)
-        kv = self.kv_norm.forward(kv)
-        apply_rotary_emb_decode(kv[..., -rd:], freqs_t)
-        act_quant_fp8_inplace(kv[..., :-rd], 64)
-        # Persistent window write: each row's new token to its own window slot (swa_ratio=1).
-        self.attn.store_window(kv.view(B, -1), self.layer_id, window_slots)
-        # prev_window_slots (compressor rolling carry, read from the previous token's window page)
-        # and window_slots_topk (the GLOBAL window-ring slots, window-first column order) are
-        # layer-invariant -> taken from the hoisted wctx instead of recomputed here.
-        n_window = win
         cmp_counts = None
-        if self.compress_ratio:
-            self.compressor.decode_step(x, pos, prev_window_slots, window_slots, rows)
-            valid = (pos + 1) // ratio  # [B] per-row compressed block count
-            if self.indexer is not None:
-                # Indexer returns the selected BLOCK indices (offset 0) into [0, n_cmp_stage) or -1.
-                blocks = self.indexer.decode_step(
-                    x, qr, pos, 0, prev_window_slots, window_slots, rows, n_cmp_stage
-                )  # [B, 1, k] block index or -1
-            else:
-                # Each valid block b is its own pick (column order = block order); invalid -> -1.
-                blk = torch.arange(n_cmp_stage, device=device)
-                col_valid = blk[None, :] < valid[:, None]  # [B, n_cmp_stage]
-                blocks = torch.where(col_valid, blk[None, :], -1).view(B, 1, n_cmp_stage)
-            # Block index -> GLOBAL cmp row, off the decode SNAPSHOT (rows are local).
-            compress_idxs = self.attn.blocks_to_global(blocks, ratio, rows=rows)
-            topk_idxs = torch.cat([window_slots_topk, compress_idxs], dim=-1)
-            # Valid compressed picks are a PREFIX of the list: the ratio-128 layer emits blocks in
-            # order, and the indexer's top-k sorts its -1 picks (score -inf) last. So one count per
-            # row bounds the kernel's loop -- read from DEVICE memory, so the captured graph's work
-            # tracks the live position instead of the staged width.
-            cmp_counts = valid.clamp(max=compress_idxs.shape[-1]).to(torch.int32).view(B, 1)
+        if multi and ratio:
+            ev_qr = torch.cuda.Event()
+            ev_qr.record(main)
+            s_idx.wait_event(ev_qr)  # the indexer needs the normalized q latent only
+            with torch.cuda.stream(s_idx):
+                topk_idxs, cmp_counts = self._candidates(x, qr, pos, rows, window_slots, prev_window_slots, window_slots_topk, n_cmp_stage)
+        q = self.wq_b.forward(q).unflatten(-1, (self.n_heads, self.head_dim))
+        if _FUSED_QKV and self._freqs_real is not None:
+            qnorm_rope_inplace(q, self.eps, self._freqs_real, pos, rd)  # per-head RMSNorm + RoPE, one launch
         else:
+            q = rms_norm(q, None, self.eps)
+            self._rope(q[..., -rd:], pos, freqs_t)  # per-row position freqs
+
+        n_window = win
+        if multi:
+            for st in (s_kv, s_cmp, s_idx):
+                main.wait_stream(st)  # join
+        else:
+            self._kv_tail(x, pos, window_slots, freqs_t, B, rd)
+            if ratio:
+                self.compressor.decode_step(x, pos, prev_window_slots, window_slots, rows)
+                topk_idxs, cmp_counts = self._candidates(x, qr, pos, rows, window_slots, prev_window_slots, window_slots_topk, n_cmp_stage)
+        if not ratio:
             topk_idxs = window_slots_topk
         topk_idxs = topk_idxs.int()
 
@@ -406,5 +490,6 @@ class Attention(BaseOP):
             q, self.layer_id, topk_idxs, n_window, self.attn_sink, self.softmax_scale,
             cmp_counts=cmp_counts, has_compression=bool(ratio),
         )
-        apply_rotary_emb_decode(o[..., -rd:], freqs_t, True)  # per-row position freqs (inverse)
+        self._rope(o[..., -rd:], pos, freqs_t, True)  # per-row position freqs (inverse)
         return self._wo(o, B, 1)
+

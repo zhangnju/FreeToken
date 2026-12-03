@@ -65,6 +65,109 @@ def _read_shard_odirect_parallel(path: str, workers: int, chunk: int) -> mmap.mm
     return buf
 
 
+_ST_DTYPES = {
+    "U8": torch.uint8, "I8": torch.int8, "F8_E4M3": torch.float8_e4m3fn, "F16": torch.float16,
+    "BF16": torch.bfloat16, "F32": torch.float32, "I32": torch.int32, "I64": torch.int64, "I16": torch.int16, "F8_E5M2": torch.float8_e5m2, "F64": torch.float64,
+}
+
+
+def _plan_runs(spans: list[tuple[str, int, int]], gap: int, blk: int) -> tuple[list[tuple[int, int, int]], dict[str, int], int]:
+    """Coalesce byte spans ``(name, begin, end)`` (absolute file offsets) into block-aligned runs.
+
+    Spans closer than ``gap`` bytes share one run (reading the hole is cheaper than another IO). Each run is widened
+    to whole ``blk`` blocks and gets a block-aligned slot in one buffer, so every read can DMA straight into it.
+    Returns ``(runs, where, size)``: runs as ``(file_start, nbytes, dest)``, each span's buffer offset, the buffer size.
+    """
+    runs: list[list[int]] = []
+    members: list[list[tuple[str, int]]] = []
+    for name, b, e in sorted(spans, key=lambda t: t[1]):
+        if runs and b - runs[-1][1] <= gap:
+            runs[-1][1] = max(runs[-1][1], e)
+        else:
+            runs.append([b, e])
+            members.append([])
+        members[-1].append((name, b))
+    out, where, dest = [], {}, 0
+    for (b, e), names in zip(runs, members):
+        a = b - b % blk
+        n = -(-(e - a) // blk) * blk
+        out.append((a, n, dest))
+        for name, nb in names:
+            where[name] = dest + (nb - a)
+        dest += n
+    return out, where, dest
+
+
+def iter_tensor_rows_parallel(
+    model_path: str,
+    rows: dict[str, tuple[int, int] | None],
+    *,
+    workers: int = 8,
+    chunk: int = 8 << 20,
+    gap: int = 64 << 10,
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Read ``rows[name]`` = ``(r0, r1)`` (leading-dim rows ``r0:r1``) or ``None`` (whole tensor) of each named tensor.
+
+    For a TP rank that only keeps some rows of a tensor (its slice of an expert's gate/up): reads just those bytes
+    instead of whole shards. Per shard, the wanted byte spans are coalesced into block-aligned runs (holes up to
+    ``gap`` are read through) that land in one page-aligned buffer with chunked O_DIRECT reads on ``workers``
+    threads; tensors are views into it. The next shard is read while the current one is consumed.
+    """
+    from freetoken.models.loader import safetensors_weight_map
+    from freetoken.moe.host_banks import _BLK, _preadv_all
+    from freetoken.utils.hf import download_hf_weight
+
+    model_path = download_hf_weight(model_path)
+    by_shard: dict[str, list[str]] = {}
+    for name, shard in safetensors_weight_map(model_path).items():
+        if name in rows:
+            by_shard.setdefault(shard, []).append(name)
+
+    def read_shard(shard: str, pool: ThreadPoolExecutor) -> list[Tuple[str, torch.Tensor]]:
+        path = os.path.join(model_path, shard)
+        with open(path, "rb") as fh:
+            n = struct.unpack("<Q", fh.read(8))[0]
+            header = json.loads(fh.read(n))
+        data0, size = 8 + n, os.path.getsize(path)
+        spans, shapes = [], {}
+        for name in by_shard[shard]:
+            meta = header[name]
+            shape = list(meta["shape"])
+            begin, end = meta["data_offsets"]
+            span = rows[name]
+            if span is not None:
+                row_bytes = (end - begin) // shape[0]
+                begin, end = begin + span[0] * row_bytes, begin + span[1] * row_bytes
+                shape[0] = span[1] - span[0]
+            spans.append((name, data0 + begin, data0 + end))
+            shapes[name] = (_ST_DTYPES[meta["dtype"]], shape, end - begin)
+        runs, where, total = _plan_runs(spans, gap, _BLK)
+        buf = mmap.mmap(-1, max(total, _BLK))  # anonymous: page-aligned
+        mv = memoryview(buf)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        try:
+            jobs = [(a + o, dest + o, min(chunk, n - o)) for a, n, dest in runs for o in range(0, n, chunk)]
+            # the last block of the file may be partial: O_DIRECT then reads only up to EOF
+            list(pool.map(lambda j: _preadv_all(fd, mv[j[1]:j[1] + j[2]], j[0], min(j[2], size - j[0])), jobs))
+        finally:
+            os.close(fd)
+        out = []
+        for name, _, _ in spans:
+            dtype, shape, nbytes = shapes[name]
+            t = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=where[name])
+            out.append((name, t.view(dtype).view(shape)))
+        return out
+
+    shards = sorted(by_shard)
+    with ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(1) as ahead:
+        nxt = ahead.submit(read_shard, shards[0], pool) if shards else None
+        for k in range(len(shards)):
+            cur = nxt.result()
+            nxt = ahead.submit(read_shard, shards[k + 1], pool) if k + 1 < len(shards) else None
+            yield from cur
+            del cur
+
+
 def iter_expert_tensors_parallel(
     model_path: str,
     is_expert: Callable[[str], bool],

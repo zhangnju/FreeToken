@@ -189,6 +189,11 @@ class OffloadMoeCache:
         # Set by the engine when hybrid decode hands CPU routes to a kernel that reads slot 0 with weight 0 (no supports_inactive_slots).
         # With several quants a staging buffer can leave another quant's bytes in a pool's slot 0, which may decode to NaN, so the last prefill layer zeroes those rows.
         self.zero_inactive_route_slots = False
+        # Device policy table + routing ring of the adaptive hybrid backend (see moe/adaptive), None = static fetch cap.
+        self.adaptive = None
+        # Set per prefill forward by the adaptive controller: the fetch fraction (Q16) when this chunk
+        # runs as hybrid decode instead of streaming whole layers, None for the streaming path.
+        self.prefill_hybrid_q16: int | None = None
         # num_experts floor + nvfp4_marlin slot cap, shared with the runtime-rebuild path.
         self.validate_rebuild(self.cache_size, self.pool_sizes)
         assert not self.prefill_overlap or self.cache_size >= 2 * self.num_experts, (
@@ -1026,8 +1031,15 @@ class OffloadMoeCache:
         self._pending_whole_layer = False
         ensure_experts(self, layer_id, expert_ids)
 
+    def enable_adaptive(self, max_bs: int, ring: int, q16: int = 0, floor: int = 0) -> None:
+        from freetoken.moe.adaptive.buffers import AdaptiveBuffers
+
+        self.adaptive = AdaptiveBuffers.create(
+            self.device, self.num_layers, self.num_experts, max_bs, ring, q16, floor
+        )
+
     def ensure_experts_hybrid(
-        self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
+        self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False, policy_row: int = 0
     ) -> HybridRoutes:
         """Capped-fetch LRU for the hybrid backend.
 
@@ -1047,7 +1059,7 @@ class OffloadMoeCache:
         self._pending_src_layer = layer_id
         self._pending_whole_layer = False
         return ensure_experts_hybrid(
-            self, layer_id, expert_ids, weights, self.hybrid_max_fetch, self.hybrid_fetch_fraction, clamp
+            self, layer_id, expert_ids, weights, self.hybrid_max_fetch, self.hybrid_fetch_fraction, clamp, policy_row
         )
 
     def materialize_layer(self, layer_id: int) -> None:

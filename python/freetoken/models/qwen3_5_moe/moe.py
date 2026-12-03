@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.layers import (
     BaseOP,
     LinearColParallelMerged,
@@ -31,8 +32,8 @@ class _SharedExpert(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj.forward(silu_and_mul(self.gate_up_proj.forward(x)))
+    def forward(self, x: torch.Tensor, reduce: bool = True) -> torch.Tensor:
+        return self.down_proj.forward(silu_and_mul(self.gate_up_proj.forward(x)), reduce=reduce)
 
 
 class Qwen3_5DenseMLP(_SharedExpert):
@@ -68,6 +69,14 @@ class Qwen3_5MoE(BaseOP):
             prefix=f"{prefix}.shared_expert",
         )
         self.shared_expert_gate = LinearReplicated(config.hidden_size, 1, has_bias=False)
+        # Under TP the shared expert's down_proj and the routed experts both end in a partial sum. The shared gate is
+        # a per-token scalar replicated on every rank, so routed + gate * shared sums across ranks term by term:
+        # both branches skip their all_reduce and the block reduces once (one collective per layer instead of two).
+        self._comm = DistributedCommunicator()
+        self._tp_size = get_tp_info().size
+
+    def _reduce(self, partial: torch.Tensor) -> torch.Tensor:
+        return self._comm.all_reduce(partial) if self._tp_size > 1 else partial
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
@@ -76,10 +85,10 @@ class Qwen3_5MoE(BaseOP):
         # kernel may write into ``hidden_states`` in place, which would corrupt the
         # shared expert's input (HF also evaluates the shared expert first).
         router_logits = self.gate.forward(hidden_states)
-        shared = self.shared_expert.forward(hidden_states)
+        shared = self.shared_expert.forward(hidden_states, reduce=False)
         shared = shared * torch.sigmoid(self.shared_expert_gate.forward(hidden_states))
-        routed = self.experts.forward(hidden_states=hidden_states, router_logits=router_logits)
-        return (routed + shared).view(num_tokens, hidden_dim)
+        routed = self.experts.forward(hidden_states=hidden_states, router_logits=router_logits, reduce=False)
+        return self._reduce(routed + shared).view(num_tokens, hidden_dim)
 
 
 __all__ = ["Qwen3_5MoE", "Qwen3_5DenseMLP"]

@@ -71,6 +71,15 @@ class EnvClassSingleton:
     FLASHINFER_USE_TENSOR_CORES = EnvOption()
     DISABLE_OVERLAP_SCHEDULING = EnvBool(False)
     PYNCCL_MAX_BUFFER_SIZE = EnvMem(1024**3)
+    # TP > 1: put each rank's CPU MoE pool and expert banks on its GPU's NUMA nodes (heterogeneous TP).
+    # Off by default: on a 2-socket EPYC it measured 1-3% slower than the contiguous core split.
+    HTP_RANK_NODES = EnvBool(False)
+    # TP > 1 hybrid: TP rank 0 computes every rank's CPU routes over full-width experts (moe/htp_decouple.py)
+    HTP_DECOUPLE = EnvBool(False)
+    # TP > 1 adaptive policy: cost tables hold the slowest rank's times (a layer waits for the last rank)
+    ADAPTIVE_SLOWEST_RANK = EnvBool(True)
+    # TP > 1 parallel NVFP4 expert load: each rank reads only its own gate/up rows (down is read whole)
+    TP_SLICE_READ = EnvBool(True)
     # GatedDeltaNet recurrent (SSM) state dtype: float32 (default) | bfloat16 | float16.
     # fp32 matches the Qwen3.x configs (mamba_ssm_dtype); fp16/bf16 halves the GDN state
     # pool at some precision cost on the long recurrence (mirrors SGLang's mamba_ssm_dtype).

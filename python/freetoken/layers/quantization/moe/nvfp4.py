@@ -26,6 +26,7 @@ from freetoken.utils import init_logger
 from ..registry import LayerKind, register_method
 from ..scheme import NVFP4_GROUP as GROUP, QuantKind
 from .base import BankSpec, ExpertView, fused_global, fused_piece, gated_epilogue_reason, global_rows, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from .base import rank_gate_up as _rank_gate_up, rank_k as _rank_k
 
 logger = init_logger(__name__)
 
@@ -41,14 +42,16 @@ class TritonNvfp4MoEKernel(MoEKernel):
     cpu_format = "nvfp4"
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
-        reason = self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
+        if cfg.tp_size > 1 and cfg.intermediate % (cfg.tp_size * 2 * GROUP):
+            return f"intermediate {cfg.intermediate} does not split into whole 32-wide blocks over TP {cfg.tp_size}"
+        reason = self._common_reject(cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False)
         if reason:
             return reason
         reason = gated_epilogue_reason(cfg)
         return f"triton nvfp4 MoE kernel: {reason}" if reason else None
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
-        i, h = cfg.intermediate, cfg.hidden
+        i, h = cfg.local_intermediate, cfg.hidden
         return {
             "gate_up": BankSpec((2 * i, h // 2), torch.uint8),
             "gate_up_scale": BankSpec((2 * i, h // GROUP), FP8),
@@ -59,11 +62,11 @@ class TritonNvfp4MoEKernel(MoEKernel):
         }
 
     def pack(self, pieces, cfg: MoEConfig, out):
-        out["gate_up"].copy_(fused_piece(pieces, "gate_up"))
-        out["gate_up_scale"].copy_(fused_piece(pieces, "gate_up_scale"))
-        out["gate_up_global"].copy_(fused_global(pieces, cfg.intermediate))
-        out["down"].copy_(pieces["down"])
-        out["down_scale"].copy_(pieces["down_scale"])
+        out["gate_up"].copy_(_rank_gate_up(fused_piece(pieces, "gate_up"), cfg))
+        out["gate_up_scale"].copy_(_rank_gate_up(fused_piece(pieces, "gate_up_scale"), cfg))
+        out["gate_up_global"].copy_(_rank_gate_up(fused_global(pieces, cfg.intermediate), cfg))
+        out["down"].copy_(_rank_k(pieces["down"], cfg, 2))
+        out["down_scale"].copy_(_rank_k(pieces["down_scale"], cfg, GROUP))
         out["down_global"].copy_(global_rows(pieces["down_global"], cfg.hidden))
         return {}
 

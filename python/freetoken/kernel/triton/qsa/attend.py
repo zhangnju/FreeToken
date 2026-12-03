@@ -5,9 +5,20 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+
+@functools.cache
+def _max_shared_mem(device_index: int) -> int:
+    try:
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        return int(props["max_shared_mem"])
+    except Exception:
+        return 0
 
 
 @triton.jit
@@ -277,10 +288,16 @@ def qsa_sparse_paged_attention(
     else:
         block_n, target_splits, partial_warps = 64, 1, 2
 
-    num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
     # Avoid empty splits when the selection width is smaller than the profile.
-    max_useful_splits = 1 << (num_tiles.bit_length() - 1)
+    profile_tiles = triton.cdiv(logical_indices.shape[1], block_n)
+    max_useful_splits = 1 << (profile_tiles.bit_length() - 1)
     num_splits = min(max_useful_splits, target_splits)
+    # The K and V tiles live in shared memory: head_dim 256 at BLOCK_N=64 overflows the 64 KiB LDS of RDNA4.
+    # Narrower tiles keep the split count above, so every launch profile still merges the same splits.
+    smem = _max_shared_mem(q.device.index if q.device.index is not None else torch.cuda.current_device())
+    while smem and block_n > 16 and 2 * block_n * head_dim * q.element_size() >= smem:
+        block_n //= 2
+    num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:

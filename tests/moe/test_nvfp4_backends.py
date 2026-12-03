@@ -532,3 +532,41 @@ def test_b12x_pack_keeps_per_layer_banks_and_flat_alphas():
     assert len(cache.bank_sources["gate_up"]) == L
     assert sum(t.shape[0] for t in cache.bank_sources["gate_up"]) == total
     assert cache.gate_up_alpha.shape == (total,)
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_triton_pack_tp_slices_sum_to_the_full_expert(tp):
+    """Each TP rank packs its slice of the intermediate; the ranks' partial outputs sum to the unsharded expert."""
+    from freetoken.layers.quantization.moe.base import MoEConfig
+    from freetoken.layers.quantization.moe.nvfp4 import TritonNvfp4MoEKernel
+
+    sources = _make_native_sources(torch.device("cpu"))
+    pieces = next(_pieces(sources))[3]
+    kernel = TritonNvfp4MoEKernel()
+    x = torch.randn(H, generator=torch.Generator().manual_seed(1))
+    full = torch.zeros(E, H)
+    for e in range(E):
+        gu = _dequant_ref(pieces["gate_up"][e], pieces["gate_up_scale"][e], pieces["gate_up_global"][e]) @ x
+        dn = _dequant_ref(pieces["down"][e], pieces["down_scale"][e], pieces["down_global"][e])
+        full[e] = dn @ (torch.nn.functional.silu(gu[:I]) * gu[I:])
+    total = torch.zeros(E, H)
+    for rank in range(tp):
+        cfg = MoEConfig(num_experts=E, hidden=H, intermediate=I, top_k=TOPK, tp_rank=rank, tp_size=tp)
+        assert kernel.unusable_reason(cfg) is None
+        out = {role: torch.empty((E, *spec.shape), dtype=spec.dtype) for role, spec in kernel.layout(cfg).items()}
+        kernel.pack({k: v.clone() for k, v in pieces.items()}, cfg, out)
+        w = I // tp
+        for e in range(E):
+            gu = _dequant_ref(out["gate_up"][e], out["gate_up_scale"][e], out["gate_up_global"][e]) @ x
+            dn = _dequant_ref(out["down"][e], out["down_scale"][e], out["down_global"][e])
+            assert dn.shape == (H, w)
+            total[e] += dn @ (torch.nn.functional.silu(gu[:w]) * gu[w:])
+    torch.testing.assert_close(total, full, rtol=1e-4, atol=1e-3 * float(full.abs().max()))
+
+
+def test_triton_rejects_tp_that_splits_a_scale_block():
+    from freetoken.layers.quantization.moe.base import MoEConfig
+    from freetoken.layers.quantization.moe.nvfp4 import TritonNvfp4MoEKernel
+
+    cfg = MoEConfig(num_experts=E, hidden=H, intermediate=96, top_k=TOPK, tp_rank=0, tp_size=2)
+    assert "32-wide blocks" in TritonNvfp4MoEKernel().unusable_reason(cfg)

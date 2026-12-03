@@ -73,6 +73,8 @@ def iter_nvfp4_expert_pieces(
     chunk: int = 8 << 20,
     drop_page_cache: DropPageCache | None = None,
     primary: bool = True,
+    tp_rank: int | None = None,
+    tp_size: int | None = None,
 ):
     """One piece per routed expert: ``gate`` / ``up`` / ``down`` codes plus their ``_scale``
     (fp8 block scales) and ``_global`` (the per-tensor scale, reciprocal for quant-side dialects,
@@ -132,7 +134,33 @@ def iter_nvfp4_expert_pieces(
                 tensor = _ingest_global(spec, tensor)
             yield name, tensor
 
-    return per_expert_pieces(_parallel() if parallel else _serial(), wanted.get, tensors_per_expert=9)
+    if tp_size is None:
+        from freetoken.distributed import try_get_tp_info
+
+        tp = try_get_tp_info()
+        tp_rank, tp_size = (tp.rank, tp.size) if tp is not None else (0, 1)
+
+    def _rank_rows():
+        """TP: read only this rank's gate/up rows (contiguous per tensor); down is split along K, so it is read whole."""
+        from freetoken.models.weight import iter_tensor_rows_parallel
+
+        rows = {}
+        for name, (_, _, role) in wanted.items():
+            if role.startswith(("gate", "up")) and not role.endswith("_global"):
+                inter = config.moe_intermediate_size
+                w = inter // tp_size
+                rows[name] = (tp_rank * w, (tp_rank + 1) * w)
+            else:
+                rows[name] = None
+        for name, tensor in iter_tensor_rows_parallel(folder, rows, workers=workers):
+            if wanted[name][2].endswith("_global"):
+                tensor = _ingest_global(spec, tensor)
+            yield name, tensor
+
+    from freetoken.env import ENV
+
+    source = _rank_rows() if parallel and tp_size > 1 and ENV.TP_SLICE_READ.value else (_parallel() if parallel else _serial())
+    return per_expert_pieces(source, wanted.get, tensors_per_expert=9)
 
 
 __all__ = ["Nvfp4ExpertSourceSpec", "iter_nvfp4_expert_pieces"]

@@ -8,13 +8,20 @@ import triton
 import triton.language as tl
 from flashlib.kernels.slot_cache import lru_ensure
 
+from freetoken.moe.adaptive.buffers import HYBRID_FETCH, HYBRID_FETCH_BY_LOAD
+
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
 # count). "recency" (default) fetches the experts most-recently active before this step
 # (LRU on the expert -> prioritizes recurring misses, lowering the steady miss rate);
-# "lowest_id" fetches the smallest expert ids (the original, routing-blind heuristic).
-_HYBRID_FETCH_BY_RECENCY = (
-    os.getenv("FREETOKEN_HYBRID_FETCH", "recency").strip().lower() != "lowest_id"
-)
+# "load" fetches the experts with the most routes this step first (recency, then id, break
+# ties); "lowest_id" fetches the smallest expert ids (the original, routing-blind heuristic).
+_HYBRID_FETCH_BY_RECENCY = HYBRID_FETCH != "lowest_id"
+
+# Adaptive policy: fetch at least this many of a layer's misses each step even when the solver's
+# fraction rounds to fewer. The solver prices one step at a time and cannot see that a fetched
+# expert keeps hitting for many later steps, so left alone it settles on never fetching and the
+# cache stays cold. 0 gives the paper's pure per-step choice.
+ADAPTIVE_MIN_FETCH = max(0, int(os.getenv("FREETOKEN_ADAPTIVE_MIN_FETCH", "1")))
 
 
 def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
@@ -58,6 +65,7 @@ def ensure_experts_hybrid(
     max_fetch: int,
     fetch_fraction: float = 0.0,
     clamp: bool = False,
+    policy_row: int = 0,
 ) -> HybridRoutes:
     """Capped-fetch variant of ``ensure_experts`` (hybrid backend).
 
@@ -77,7 +85,7 @@ def ensure_experts_hybrid(
     frac_q16 = min(1 << 16, max(0, round(fetch_fraction * (1 << 16))))
     weights = weights.contiguous()
     routes = HybridRoutes(expert_ids, torch.empty_like(weights), torch.empty_like(expert_ids))
-    _ensure_experts_hybrid_gpu(cache, layer_id, expert_ids, weights, routes, clamp, max_fetch, frac_q16)
+    _ensure_experts_hybrid_gpu(cache, layer_id, expert_ids, weights, routes, clamp, max_fetch, frac_q16, policy_row)
     return routes
 
 
@@ -132,8 +140,10 @@ def _ensure_experts_hybrid_gpu(
     clamp: bool,
     max_fetch: int,
     frac_q16: int,
+    policy_row: int,
 ) -> None:
     id_of_slot, usage = cache.pool_state(layer_id)
+    adaptive = cache.adaptive
     num_slots = id_of_slot.numel()
     block_e = triton.next_power_of_2(cache.num_experts)
     block_c = triton.next_power_of_2(num_slots)
@@ -154,17 +164,22 @@ def _ensure_experts_hybrid_gpu(
         routes.cpu_ids,
         routes.gpu_w,
         *(cache.hybrid_stats if cache.collect_stats else (expert_ids,) * 2),
+        *((adaptive.policy_q16, adaptive.instr_idx, adaptive.instr_load, adaptive.instr_rec) if adaptive else (expert_ids,) * 4),
         layer_id,
         expert_ids.numel(),
         int(max_fetch),
         int(frac_q16),
+        int(policy_row),
         cache.num_experts,
+        cache.num_layers,
         num_slots,
         BLOCK_E=block_e,
         BLOCK_C=block_c,
         BY_RECENCY=_HYBRID_FETCH_BY_RECENCY,
+        BY_LOAD=HYBRID_FETCH_BY_LOAD,
         CLAMP=clamp,
         STATS=cache.collect_stats,
+        POLICY=adaptive is not None,
         num_warps=num_warps,
     )
 
@@ -268,7 +283,7 @@ def _materialize_layer_kernel(
 
 
 
-@triton.jit(do_not_specialize=["layer_id", "num_active", "max_fetch", "fetch_frac_q16", "cache_size", "id_of_slot_ptr", "usage_ptr"])
+@triton.jit(do_not_specialize=["layer_id", "num_active", "max_fetch", "fetch_frac_q16", "policy_row", "cache_size", "id_of_slot_ptr", "usage_ptr"])
 def _ensure_experts_hybrid_kernel(
     expert_ids_ptr,
     slot_for_id_ptr,
@@ -286,17 +301,25 @@ def _ensure_experts_hybrid_kernel(
     gpu_w_ptr,
     stats_ptr,
     stats_layer_ptr,
+    policy_ptr,
+    instr_idx_ptr,
+    instr_load_ptr,
+    instr_rec_ptr,
     layer_id,
     num_active,
     max_fetch,
     fetch_frac_q16,
+    policy_row,
     num_experts: tl.constexpr,
+    num_layers: tl.constexpr,
     cache_size,
     BLOCK_E: tl.constexpr,
     BLOCK_C: tl.constexpr,
     BY_RECENCY: tl.constexpr,
+    BY_LOAD: tl.constexpr,
     CLAMP: tl.constexpr,
     STATS: tl.constexpr,
+    POLICY: tl.constexpr,
 ):
     """Capped-fetch timestamp-LRU (hybrid backend).
 
@@ -309,10 +332,17 @@ def _ensure_experts_hybrid_kernel(
     = the capped fetch count (copy_missing), ``num_missing_full`` = the pre-cap miss count
     (stats).
 
+    ``POLICY`` (adaptive backend) reads the fetch fraction from a device table row,
+    ``policy_ptr[policy_row]``, so the solver can retune it between graph replays, and
+    fetches ``max(round(num_missing * q), floor)`` experts (q and floor are packed in the row, ``adaptive.buffers.pack_policy``). When the host has armed ``instr_idx_ptr``
+    (>= 0) it also records every expert's route load and, for the missing ones, their
+    recency into that ring slot, which is what the solver replays offline.
+
     Which misses to fetch is the cap policy. ``BY_RECENCY`` (default) fetches the experts
     most-recently active before this step (LRU on the expert, via ``expert_recency``),
     breaking ties toward the lower expert id -- this prioritizes *recurring* misses for
-    caching, lowering the steady miss rate. Otherwise the lowest expert ids are fetched
+    caching, lowering the steady miss rate. ``BY_LOAD`` ranks by this step's route count first.
+    Otherwise the lowest expert ids are fetched
     (``missing_rank``), the original routing-blind heuristic."""
     step = tl.load(step_ptr) + 1
     tl.store(step_ptr, step)
@@ -322,15 +352,22 @@ def _ensure_experts_hybrid_kernel(
     off_e = tl.arange(0, BLOCK_E)
     e_mask = off_e < num_experts
     is_active = tl.zeros((BLOCK_E,), dtype=tl.int1)
+    route_load = tl.zeros((BLOCK_E,), dtype=tl.int32)
     for i in tl.range(num_active):
         e = tl.load(expert_ids_ptr + i)
         is_active = is_active | (off_e == e)
+        if POLICY:
+            route_load += (off_e == e).to(tl.int32)
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
     num_missing = tl.sum(is_missing.to(tl.int32))
     # Cap the fetches; the overflow misses are computed on the CPU (left non-resident).
-    if fetch_frac_q16 > 0:
+    if POLICY:
+        packed = tl.load(policy_ptr + policy_row)
+        max_fetch = (num_missing * (packed & 1048575) + 32768) >> 16
+        max_fetch = tl.maximum(max_fetch, tl.minimum(num_missing, packed >> 20))  # the row's min-fetch floor
+    elif fetch_frac_q16 > 0:
         # Bandwidth-matched split (fetch_frac = pcie_bw / cpu_bw): fetch time scales with
         # F * (1 - frac), CPU time with (M - F) * frac; they balance at F = frac * M. Pick
         # the integer neighbor that minimizes the slower (max) side of the overlap.
@@ -352,11 +389,20 @@ def _ensure_experts_hybrid_kernel(
     # spans only [0, num_experts), so it can only break exact-recency ties).
     if BY_RECENCY:
         rec = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1).to(tl.int64)
-        score = tl.where(
-            is_missing, rec * num_experts + (num_experts - 1 - off_e), -1152921504606846976
-        ).to(tl.int64)
+        key = rec * num_experts + (num_experts - 1 - off_e)
+        if BY_LOAD:
+            key += route_load.to(tl.int64) << 40  # recency steps stay far below 2^40 / num_experts
+        score = tl.where(is_missing, key, -1152921504606846976).to(tl.int64)
     else:
         missing_rank = tl.cumsum(is_missing.to(tl.int32)) - 1
+
+    if POLICY:
+        ring = tl.load(instr_idx_ptr)
+        if ring >= 0:
+            out = (ring * num_layers + layer_id) * num_experts + off_e
+            rec0 = tl.load(expert_recency_ptr + base + off_e, mask=e_mask, other=-1)
+            tl.store(instr_load_ptr + out, route_load, mask=e_mask)
+            tl.store(instr_rec_ptr + out, tl.where(is_missing, rec0, -2), mask=e_mask)
 
     # ---- Phase 2: evict victims by argmin(usage), only for the capped fetches ----
     if num_fetch > 0:

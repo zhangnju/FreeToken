@@ -2,17 +2,34 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from freetoken.core import get_global_ctx
 from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
-from freetoken.kernel.triton.dsv4.compress import gated_pool
+from freetoken.kernel.triton.dsv4.compress import compress_state_step, gated_pool
+from freetoken.kernel.triton.dsv4.compress_finish import compress_finish
+from freetoken.kernel.triton.dsv4.rope import rope_decode_pos_inplace
 from freetoken.kernel.triton.dsv4.fp8_linear import act_quant_fp8_inplace, fp4_act_quant_inplace
-from freetoken.kernel.triton.dsv4.hadamard import hadamard_transform
+from freetoken.kernel.triton.dsv4.hadamard import hadamard_fp4_inplace, hadamard_transform
 from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
 
 from .args import DeepseekV4Args
 from .ops import apply_rotary_emb, apply_rotary_emb_decode
+
+
+_FUSED_STATE = os.environ.get("FREETOKEN_FUSED_COMPRESS", "1") != "0"
+_FUSED_FINISH = _FUSED_STATE and os.environ.get("FREETOKEN_FUSED_COMPRESS_FINISH", "1") != "0"
+_FREQS_REAL: dict = {}  # complex rope table -> its (cos, sin) interleaved fp32 twin, shared by the layers that share the table
+
+
+def _freqs_real(freqs_cis: torch.Tensor) -> torch.Tensor:
+    key = (freqs_cis.data_ptr(), tuple(freqs_cis.shape))
+    t = _FREQS_REAL.get(key)
+    if t is None:
+        t = _FREQS_REAL[key] = torch.view_as_real(freqs_cis).flatten(-2).contiguous()
+    return t
 
 
 class Compressor(BaseOP):
@@ -69,6 +86,7 @@ class Compressor(BaseOP):
         self.tier = tier
         self.P = pool.P
         self._freqs_cis = freqs_cis
+        self._freqs_real = _freqs_real(freqs_cis) if _FUSED_FINISH else None
         self._device = device
         coff = self.coff
         self._kv_state = torch.zeros(
@@ -78,6 +96,21 @@ class Compressor(BaseOP):
             (1, coff * self.compress_ratio, coff * self.head_dim),
             float("-inf"), dtype=torch.float32, device=device,
         )
+
+    def _merged_weight(self):
+        """``wkv`` and ``wgate`` weights stacked into one ``[2 * coff * d, dim]`` matrix (built once, outside graph capture; the two modules'
+        weights become views of it, so nothing is duplicated). None while that cannot be done -- e.g. under capture before the first eager step."""
+        w = getattr(self, "_w_cat", None)
+        if w is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            a, b = self.wkv.weight, self.wgate.weight
+            if a.shape != b.shape or a.dtype != b.dtype or not a.is_cuda:
+                return None
+            w = torch.cat([a, b], dim=0)
+            self.wkv.weight, self.wgate.weight = w[: a.shape[0]], w[a.shape[0]:]
+            self._w_cat = w
+        return w
 
     def reset(self) -> None:
         # Reset the rolling carry register (prefill re-seeds it). bs=1 single stream.
@@ -308,37 +341,60 @@ class Compressor(BaseOP):
         dtype = x.dtype
         item = self.item_size  # the ring's kv|score split point
         x = x.view(B, -1)
-        kv = bf16_linear_fp32(x, self.wkv.weight).view(B, 1, item)
-        score = bf16_linear_fp32(x, self.wgate.weight).view(B, 1, item)
-        idx_mod = pos % ratio  # [B]
-        score = score + self.ape.index_select(0, idx_mod).view(B, 1, item)
-        should = ((pos + 1) % ratio == 0).view(B, 1, 1)
-
-        # Read each row's rolling carry block from the PREVIOUS token's page (ks|ss split at item).
-        block = self.attn.read_carry_blocks(  # [B, ring_size, 2*item]
-            self.layer_id, self.tier, prev_window_slots, self.ring_size
-        )
-        ks = block[..., :item].clone()  # [B, ring_size, item]
-        ss = block[..., item:].clone()
-
-        if overlap:
-            wslot = (ratio + idx_mod).view(B, 1)  # per-row B-half slot
-            ks.scatter_(1, wslot.unsqueeze(-1).expand(B, 1, item), kv)
-            ss.scatter_(1, wslot.unsqueeze(-1).expand(B, 1, item), score)
-            kv_eff = torch.cat([ks[:, :ratio, :d], ks[:, ratio:, d:]], dim=1)
-            score_eff = torch.cat([ss[:, :ratio, :d], ss[:, ratio:, d:]], dim=1)
-            compressed = gated_pool(kv_eff, score_eff, dtype)
-            ks[:, :ratio] = torch.where(should, ks[:, ratio:], ks[:, :ratio])
-            ss[:, :ratio] = torch.where(should, ss[:, ratio:], ss[:, :ratio])
+        w_cat = self._merged_weight() if _FUSED_STATE else None
+        if w_cat is not None:
+            # wkv and wgate rows stacked: one GEMV for both projections; kv | score are the two column halves of its output
+            both = bf16_linear_fp32(x, w_cat)
+            kv, score = both[:, :item].view(B, 1, item), both[:, item:].view(B, 1, item)
         else:
-            ks.scatter_(1, idx_mod.view(B, 1, 1).expand(B, 1, item), kv)
-            ss.scatter_(1, idx_mod.view(B, 1, 1).expand(B, 1, item), score)
-            compressed = gated_pool(ks, ss, dtype)
-        # Persist the advanced carry block to THIS token's page (per row, disjoint blocks); the
-        # next step reads it from here. Within a page prev==cur, so this is a self-consistent roll.
-        self.attn.write_carry_blocks(
-            self.layer_id, self.tier, window_slots, self.ring_size, torch.cat([ks, ss], dim=-1)
-        )
+            kv = bf16_linear_fp32(x, self.wkv.weight).view(B, 1, item)
+            score = bf16_linear_fp32(x, self.wgate.weight).view(B, 1, item)
+        ring = self.attn.compress_state_ring(self.layer_id, self.tier)
+        if _FUSED_STATE and ring is not None and ring.buffer.dtype == torch.float32:
+            # One launch: carry-block read (previous token's page), new row, gated pool, advanced block written back
+            # (this token's page). Bit-identical to the op-by-op path below.
+            compressed = compress_state_step(
+                kv.view(B, item), score.view(B, item), self.ape, ring.buffer, pos, prev_window_slots, window_slots,
+                self.attn.window_size, ratio, overlap, d, dtype,
+            ).view(B, 1, d)
+            if _FUSED_FINISH and self._freqs_real is not None:
+                # norm + rope + (hadamard + fp4 | fp8) + destination row + scatter: one launch
+                compress_finish(
+                    compressed.view(B, d), self.norm.weight, self.norm.eps, self._freqs_real, pos, rows, self.attn.snapshot(),
+                    self.attn.compress_pool(self.layer_id, self.tier), ratio, self.attn.compress_scratch_base(self.layer_id, self.tier),
+                    rd, self.rotate,
+                )
+                return
+        else:
+            should = ((pos + 1) % ratio == 0).view(B, 1, 1)
+            idx_mod = pos % ratio  # [B]
+            score = score + self.ape.index_select(0, idx_mod).view(B, 1, item)
+
+            # Read each row's rolling carry block from the PREVIOUS token's page (ks|ss split at item).
+            block = self.attn.read_carry_blocks(  # [B, ring_size, 2*item]
+                self.layer_id, self.tier, prev_window_slots, self.ring_size
+            )
+            ks = block[..., :item].clone()  # [B, ring_size, item]
+            ss = block[..., item:].clone()
+
+            if overlap:
+                wslot = (ratio + idx_mod).view(B, 1)  # per-row B-half slot
+                ks.scatter_(1, wslot.unsqueeze(-1).expand(B, 1, item), kv)
+                ss.scatter_(1, wslot.unsqueeze(-1).expand(B, 1, item), score)
+                kv_eff = torch.cat([ks[:, :ratio, :d], ks[:, ratio:, d:]], dim=1)
+                score_eff = torch.cat([ss[:, :ratio, :d], ss[:, ratio:, d:]], dim=1)
+                compressed = gated_pool(kv_eff, score_eff, dtype)
+                ks[:, :ratio] = torch.where(should, ks[:, ratio:], ks[:, :ratio])
+                ss[:, :ratio] = torch.where(should, ss[:, ratio:], ss[:, :ratio])
+            else:
+                ks.scatter_(1, idx_mod.view(B, 1, 1).expand(B, 1, item), kv)
+                ss.scatter_(1, idx_mod.view(B, 1, 1).expand(B, 1, item), score)
+                compressed = gated_pool(ks, ss, dtype)
+            # Persist the advanced carry block to THIS token's page (per row, disjoint blocks); the
+            # next step reads it from here. Within a page prev==cur, so this is a self-consistent roll.
+            self.attn.write_carry_blocks(
+                self.layer_id, self.tier, window_slots, self.ring_size, torch.cat([ks, ss], dim=-1)
+            )
 
         compressed = self.norm.forward(compressed)
         freqs_t = self._freqs_cis.index_select(0, (pos + 1 - ratio).clamp_min(0))  # [B, rd//2]
@@ -355,6 +411,7 @@ class Compressor(BaseOP):
         # completed-block row is arithmetic: full_loc(pos) // ratio (every pos in the block shares
         # it). Read off the full-loc SNAPSHOT so a concurrent next-batch allocate cannot redirect
         # this write (overlap safety); real rows resolve to a live row, dummy rows to reserved 0.
+        should = ((pos + 1) % ratio == 0)
         cmp_dst = self.attn.decode_compress_rows(
             rows, pos, ratio, self.layer_id, self.tier, should.view(B)
         )
@@ -396,6 +453,7 @@ class Indexer(BaseOP):
         # (distinct from the attention compressor's, so the two never collide on per-page state slots).
         self.layer_id = layer_id
         self._freqs_cis = freqs_cis
+        self._freqs_real = _freqs_real(freqs_cis) if _FUSED_FINISH else None
         self._device = device
         self.compressor.bind_paged(pool, layer_id, freqs_cis, device, tier="idx")
 
@@ -411,8 +469,11 @@ class Indexer(BaseOP):
         q = self.wq_b.forward(qr)
         q = q.unflatten(-1, (self.n_heads, self.head_dim))
         apply_rotary_emb(q[..., -rd:], freqs_cis)
-        q = hadamard_transform(q)
-        fp4_act_quant_inplace(q, 32)
+        if _FUSED_FINISH and q.is_contiguous():
+            hadamard_fp4_inplace(q)  # transform + fp4 round trip, one launch
+        else:
+            q = hadamard_transform(q)
+            fp4_act_quant_inplace(q, 32)
         self.compressor.forward(x, start_pos, window_slots, ti=ti)  # scatters indexer keys to idx_pool
         weights = self.weights_proj.forward(x) * (self.softmax_scale * self.n_heads ** -0.5)
         keys = self.attn.indexer_keys(ti, end_pos // ratio, ratio, self.layer_id, bsz)
@@ -446,7 +507,7 @@ class Indexer(BaseOP):
     def decode_step(
         self, x: torch.Tensor, qr: torch.Tensor, pos: torch.Tensor, offset: int,
         prev_window_slots: torch.Tensor, window_slots: torch.Tensor, rows: torch.Tensor,
-        n_stage: int,
+        n_stage: int, raw_picks: bool = False,
     ) -> torch.Tensor:
         """Batched single-token indexer (EAGER/graph). Scores the first ``n_stage`` compressed
         indexer blocks per row (gathered PER ROW from the paged idx_pool), masks blocks beyond
@@ -458,7 +519,10 @@ class Indexer(BaseOP):
         B = x.size(0)
         ratio, rd = self.compress_ratio, self.rope_head_dim
         q = self.wq_b.forward(qr).unflatten(-1, (self.n_heads, self.head_dim))
-        apply_rotary_emb_decode(q[..., -rd:], self._freqs_cis.index_select(0, pos))  # per-row freqs
+        if self._freqs_real is not None:
+            rope_decode_pos_inplace(q[..., -rd:], self._freqs_real, pos)  # per-row freqs, gathered in the kernel
+        else:
+            apply_rotary_emb_decode(q[..., -rd:], self._freqs_cis.index_select(0, pos))  # per-row freqs
         q = hadamard_transform(q)
         fp4_act_quant_inplace(q, 32)
         # Advance the indexer's own compressor (writes this token's idx key to idx_pool per row).
@@ -475,5 +539,5 @@ class Indexer(BaseOP):
             valid, n_stage, ratio, self.layer_id,
         ).view(B, 1, n_stage)
         return self.attn.indexer_select_decode(
-            index_score, valid=valid, topk=self.index_topk, offset=offset
+            index_score, valid=valid, topk=self.index_topk, offset=offset, raw=raw_picks
         )

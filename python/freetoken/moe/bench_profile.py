@@ -49,6 +49,11 @@ def default_profile_path(gpu_uuid: str | None = None) -> str:
     return os.path.join(_cache_dir(), "benchbw.json")
 
 
+def cost_table_path(gpu_uuid: str | None, key: str) -> str:
+    """``$XDG_CACHE_HOME/freetoken/adaptive/<gpu-uuid>-<key>.json``: the adaptive hybrid policy's cost table."""
+    return os.path.join(_cache_dir(), "adaptive", f"{gpu_uuid or 'gpu'}-{key}.json")
+
+
 def latest_profile_path() -> str | None:
     """Newest ``benchbw/*.json``, else the legacy ``benchbw.json``, else None."""
     per_gpu = os.path.join(_cache_dir(), "benchbw")

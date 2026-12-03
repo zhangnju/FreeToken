@@ -107,6 +107,14 @@ class ServerArgs(SchedulerConfig):
         return f"tcp://127.0.0.1:{self.server_port + 1}"
 
 
+def _cpu_shard_arg(value: str) -> str:
+    import re
+
+    if not re.fullmatch(r"off|numa(:[1-9][0-9]*)?", value):
+        raise argparse.ArgumentTypeError(f"expected off, numa or numa:N, got {value!r}")
+    return value
+
+
 def _json_object(text: str) -> dict:
     try:
         value = json.loads(text)
@@ -366,6 +374,16 @@ def parse_args(
         action="store_true",
         dest="use_dummy_weight",
         help="Use dummy weights for testing.",
+    )
+
+    parser.add_argument(
+        "--distributed-timeout",
+        type=float,
+        default=ServerArgs.distributed_timeout,
+        help=(
+            "Seconds a TP rank waits for the others at a collective. Ranks load their experts independently, "
+            "so on a loaded host one can finish minutes after another; raise this for large offloaded models."
+        ),
     )
 
     assert ServerArgs.use_pynccl == True
@@ -815,6 +833,60 @@ def parse_args(
             "-1 (default) = auto: fetch the benched pcie/cpu bandwidth fraction of each "
             "step's misses (perfect overlap; needs an `ft bench bw` profile, else 1). "
             "0 = never fetch (all misses on CPU); large = behaves like plain offload."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-host-numa",
+        default=ServerArgs.moe_host_numa,
+        help=(
+            "NUMA placement of the host expert banks (offload family): 'auto' (default) interleaves "
+            "them over the nodes with enough free memory and does nothing on a single-node host, "
+            "'off' leaves pages where the loader touches them, or give a node list like '0,1,2,5'. "
+            "Raises CPU expert and PCIe gather bandwidth on multi-node hosts."
+        ),
+    )
+    parser.add_argument(
+        "--moe-cpu-shard",
+        type=_cpu_shard_arg,
+        default=ServerArgs.moe_cpu_shard,
+        help=(
+            "CPU MoE pool layout (hybrid/cpu): 'numa' makes one thread group per NUMA node of the pool's cores, 'numa:N' N groups "
+            "of neighbouring nodes; group g owns the g-th slice of rows of every expert (K for mxfp4), placed on its nodes and "
+            "run by its threads first (idle groups help). 'off' (default) keeps one pool over interleaved banks."
+        ),
+    )
+    parser.add_argument(
+        "--moe-hybrid-policy",
+        choices=("static", "adaptive"),
+        default=ServerArgs.moe_hybrid_policy,
+        help=(
+            "For --moe-strategy hybrid: 'static' (default) keeps the fixed fetch cap / benched "
+            "fraction; 'adaptive' profiles a per-machine cost table at first start and re-picks "
+            "the fetch fraction per decode batch size from sampled expert routing."
+        ),
+    )
+    parser.add_argument(
+        "--moe-policy-interval",
+        type=int,
+        default=ServerArgs.moe_policy_interval,
+        help="Adaptive hybrid policy: sample the expert routing every N decode steps.",
+    )
+    parser.add_argument(
+        "--moe-policy-window",
+        type=int,
+        default=ServerArgs.moe_policy_window,
+        help="Adaptive hybrid policy: routing samples kept per batch size when choosing the fetch fraction.",
+    )
+
+    parser.add_argument(
+        "--moe-prefill-hybrid-max-tokens",
+        type=int,
+        default=ServerArgs.moe_prefill_hybrid_max_tokens,
+        help=(
+            "Adaptive hybrid policy: prefill chunks of up to this many tokens run as hybrid decode "
+            "(the CPU computes the experts that are not on the GPU) when the profiled cost says that "
+            "is faster than streaming whole layers over PCIe. 0 = always stream."
         ),
     )
 

@@ -304,6 +304,80 @@ float dot_nvfp4_i8_avx512vnni(const uint8_t* packed, const uint8_t* scale, float
   }
   return s * (0.5f * global);
 }
+
+// Two 2-block halves from different places as one 4-block group: the tail of a sliced row pairs up with the
+// tail of the next slice instead of falling to the scalar loop. Globals ride in the per-block scales.
+CPU_MOE_TARGET("avx512f,avx512bw,avx512vnni,avx2")
+static inline __m512 nvfp4_i8_grp2x2(const uint8_t* pa, const uint8_t* sa, const int8_t* aa, const float* ba, float ga,
+                                     const uint8_t* pb, const uint8_t* sb, const int8_t* ab, const float* bb, float gb,
+                                     const float* e4m3, __m512i lut, __m512i idx, __m512i mask0F, __m512i idxsc) {
+  const __mmask64 hi_half = 0xFF00FF00FF00FF00ULL;
+  __m256i raw = _mm256_set_m128i(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pb)),
+                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(pa)));
+  __m512i src = _mm512_permutexvar_epi64(idx, _mm512_castsi256_si512(raw));
+  __m512i lo = _mm512_and_si512(src, mask0F);
+  __m512i hi = _mm512_and_si512(_mm512_srli_epi16(src, 4), mask0F);
+  __m512i w = _mm512_shuffle_epi8(lut, _mm512_mask_blend_epi8(hi_half, lo, hi));
+  __m512i a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(aa))),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab)), 1);
+  __m512i aw = _mm512_abs_epi8(w);
+  __mmask64 neg = _mm512_movepi8_mask(w);
+  __m512i sga = _mm512_mask_sub_epi8(a, neg, _mm512_setzero_si512(), a);
+  __m512i di = _mm512_dpbusd_epi32(_mm512_setzero_si512(), aw, sga);
+  __m128i sc4 = _mm_set_epi32(sb[1], sb[0], sa[1], sa[0]);
+  __m128 s4 = _mm_mul_ps(_mm_i32gather_ps(e4m3, sc4, 4), _mm_set_ps(bb[1] * gb, bb[0] * gb, ba[1] * ga, ba[0] * ga));
+  return _mm512_mul_ps(_mm512_cvtepi32_ps(di), _mm512_permutexvar_ps(idxsc, _mm512_castps128_ps512(s4)));
+}
+
+// One output row spread over nseg slices of Kseg each (decoupled-HTP banks): the slices' 4-block groups feed four
+// accumulator chains as one long row would, and slice tails of 2 blocks pair up. Each group carries its slice's global.
+CPU_MOE_TARGET("avx512f,avx512bw,avx512vnni,avx2")
+float dot_nvfp4_i8_avx512vnni_sliced(const uint8_t* const* packed, const uint8_t* const* scale, const float* global,
+                                     int nseg, const int8_t* asi8, int Kseg, const float* e4m3, const float* asb) {
+  const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kE2M1x2)));
+  const __m512i idx = _mm512_set_epi64(3, 3, 2, 2, 1, 1, 0, 0);
+  const __m512i mask0F = _mm512_set1_epi8(0x0F);
+  const __m512i idxsc = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+  __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+  const int nb = Kseg / 16, full = nb / 4 * 4, rem = nb - full;
+  // Every slice is its own stream (the next output row follows this one in it): prefetch two rows ahead in each,
+  // since the many short streams outrun the hardware prefetchers.
+  for (int s = 0; s < nseg; ++s) {
+    _mm_prefetch(reinterpret_cast<const char*>(packed[s] + (size_t)nb * 16), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(packed[s] + (size_t)nb * 16 + 64), _MM_HINT_T0);
+  }
+  int chain = 0;
+  for (int s = 0; s < nseg; ++s) {
+    const int8_t* a = asi8 + (size_t)s * Kseg;
+    const float* sb = asb + (size_t)s * nb;
+    const __m512 g = _mm512_set1_ps(global[s]);
+    for (int b = 0; b < full; b += 4, chain = (chain + 1) & 3)
+      acc[chain] = _mm512_fmadd_ps(nvfp4_i8_grp4(packed[s], scale[s], a, e4m3, sb, b, lut, idx, mask0F, idxsc), g, acc[chain]);
+  }
+  float tail = 0.0f;
+  int s = 0;
+  if (rem == 2) {
+    for (; s + 1 < nseg; s += 2, chain = (chain + 1) & 3) {
+      const int nb0 = full;
+      acc[chain] = _mm512_add_ps(acc[chain], nvfp4_i8_grp2x2(
+          packed[s] + (size_t)nb0 * 8, scale[s] + nb0, asi8 + (size_t)s * Kseg + (size_t)nb0 * 16, asb + (size_t)s * nb + nb0, global[s],
+          packed[s + 1] + (size_t)nb0 * 8, scale[s + 1] + nb0, asi8 + (size_t)(s + 1) * Kseg + (size_t)nb0 * 16,
+          asb + (size_t)(s + 1) * nb + nb0, global[s + 1], e4m3, lut, idx, mask0F, idxsc));
+    }
+  }
+  for (; s < nseg; ++s) {  // tails that did not pair up
+    for (int b = full; b < nb; ++b) {
+      const uint8_t* pk = packed[s] + (size_t)b * 8;
+      const int8_t* ae = asi8 + (size_t)s * Kseg + (size_t)b * 16; const int8_t* ao = ae + 8;
+      int isum = 0;
+      for (int j = 0; j < 8; ++j)
+        isum += (int)kE2M1x2[pk[j] & 0xF] * (int)ae[j] + (int)kE2M1x2[pk[j] >> 4] * (int)ao[j];
+      tail += (e4m3[scale[s][b]] * asb[(size_t)s * nb + b]) * (float)isum * global[s];
+    }
+  }
+  const float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(acc[0], acc[1]), _mm512_add_ps(acc[2], acc[3])));
+  return (sum + tail) * 0.5f;
+}
 #endif  // avx512vnni available
 #endif
 
@@ -362,6 +436,10 @@ class Nvfp4Format final : public MoeFormat {
     down_ = a.bank("down");
     dn_scale_ = a.bank("down_scale");
     dn_global_ = a.bank("down_global");
+    slices_ = static_cast<int>(a.option("slices", 1));
+    slice_experts_ = a.option("slice_experts", 0);
+    if (slices_ < 1 || (slices_ > 1 && (p.I % (slices_ * 32) || slice_experts_ <= 0)))
+      throw std::invalid_argument("nvfp4 CPU MoE: slices must split I into whole 32-row blocks and name slice_experts");
     const size_t tokens = p.max_tokens, routes = (size_t)p.max_tokens * p.top_k;
     xe_.resize(tokens * (p.H / 2));
     xo_.resize(tokens * (p.H / 2));
@@ -411,7 +489,7 @@ class Nvfp4Format final : public MoeFormat {
     const int8_t* xi8 = nvi8dot_ != nullptr ? xi8_.data() + (size_t)tok * H : nullptr;
     const float* xas = nvi8dot_ != nullptr ? xas_.data() + (size_t)tok * (H / 16) : nullptr;
     gated_rows(p, i0, i1, w_in, g, [&](int row) {
-      const size_t r = (size_t)e * (2 * p.I) + row;
+      const size_t r = gate_up_row(e, row);
       if (nvi8dot_ != nullptr)
         return nvi8dot_(packed + r * (size_t)(H / 2), scale + r * (size_t)(H / 16),
                         fp16_to_f32(global[r]), xi8, H, e4m3_lut_, xas);
@@ -422,23 +500,70 @@ class Nvfp4Format final : public MoeFormat {
 
   void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
     const int I = p.I;
+    const int K = I / slices_;  // one slice's stretch of the row; the full row when not sliced
     const uint8_t* packed = static_cast<const uint8_t*>(tbl_at(down_, layer));
     const uint8_t* scale = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
     const uint16_t* global = static_cast<const uint16_t*>(tbl_at(dn_global_, layer));
-    for (int h = h0; h < h1; ++h) {
-      for (int j = 0; j < n; ++j) {
-        const size_t r = (size_t)routes[j].r;
-        const size_t row = (size_t)routes[j].e * p.H + h;
-        out[j * kRowBlock + h - h0] = nvi8dot_ != nullptr
-            ? nvi8dot_(packed + row * (size_t)(I / 2), scale + row * (size_t)(I / 16), fp16_to_f32(global[row]),
-                       gi8_.data() + r * I, I, e4m3_lut_, gas_.data() + r * (I / 16))
-            : nvdot_(packed + row * (size_t)(I / 2), scale + row * (size_t)(I / 16), fp16_to_f32(global[row]),
-                     ge_.data() + r * (I / 2), go_.data() + r * (I / 2), I, e2m1_lut_, e4m3_lut_);
+#if CPU_MOE_X86 && defined(CPU_MOE_HAS_AVX512VNNI)
+    if (slices_ > 1 && nvi8dot_ == dot_nvfp4_i8_avx512vnni && slices_ <= kMaxSlices) {
+      const uint8_t* pk[kMaxSlices];
+      const uint8_t* sc[kMaxSlices];
+      float gl[kMaxSlices];
+      for (int h = h0; h < h1; ++h) {
+        for (int j = 0; j < n; ++j) {
+          const size_t r = (size_t)routes[j].r;
+          for (int s = 0; s < slices_; ++s) {
+            const size_t row = down_row(routes[j].e, h, s);
+            pk[s] = packed + row * (size_t)(K / 2);
+            sc[s] = scale + row * (size_t)(K / 16);
+            gl[s] = fp16_to_f32(global[row]);
+          }
+          out[j * kRowBlock + h - h0] = dot_nvfp4_i8_avx512vnni_sliced(pk, sc, gl, slices_, gi8_.data() + r * I, K,
+                                                                       e4m3_lut_, gas_.data() + r * (I / 16));
+        }
+      }
+      return;
+    }
+#endif
+    for (int j = 0; j < n; ++j)
+      for (int h = h0; h < h1; ++h) out[j * kRowBlock + h - h0] = 0.0f;
+    // Slice outermost: within a slice each route's rows are one contiguous stream, as many streams as unsliced.
+    // Interleaving the slices per row would quadruple the live streams and defeat the prefetchers (measured 2x slower).
+    for (int s = 0; s < slices_; ++s) {
+      const size_t k0 = (size_t)s * K;
+      for (int h = h0; h < h1; ++h) {
+        for (int j = 0; j < n; ++j) {
+          const size_t r = (size_t)routes[j].r;
+          const size_t row = down_row(routes[j].e, h, s);
+          out[j * kRowBlock + h - h0] += nvi8dot_ != nullptr
+              ? nvi8dot_(packed + row * (size_t)(K / 2), scale + row * (size_t)(K / 16), fp16_to_f32(global[row]),
+                         gi8_.data() + r * I + k0, K, e4m3_lut_, gas_.data() + r * (I / 16) + k0 / 16)
+              : nvdot_(packed + row * (size_t)(K / 2), scale + row * (size_t)(K / 16), fp16_to_f32(global[row]),
+                       ge_.data() + r * (I / 2) + k0 / 2, go_.data() + r * (I / 2) + k0 / 2, K, e2m1_lut_, e4m3_lut_);
+        }
       }
     }
   }
 
  private:
+  // Sliced banks (decoupled heterogeneous TP): the TP ranks' slices of every expert sit back to back, slice-major,
+  // each slice an ordinary bank of slice_experts_ experts over its I / slices_ intermediate rows -- gate_up holds
+  // that stretch of gate rows, then the same stretch of up rows; down holds those K columns of every output row.
+  size_t gate_up_row(int e, int row) const {
+    if (slices_ == 1) return (size_t)e * (2 * p.I) + row;
+    const int w = p.I / slices_;
+    const int up = row >= p.I;
+    const int i = row - up * p.I;
+    const int s = i / w;
+    return ((size_t)s * slice_experts_ + e) * (2 * w) + up * w + (i - s * w);
+  }
+  size_t down_row(int e, int h, int s) const {
+    return ((size_t)s * (slices_ == 1 ? 0 : slice_experts_) + e) * p.H + h;
+  }
+
+  static constexpr int kMaxSlices = 16;
+  int slices_ = 1;
+  int64_t slice_experts_ = 0;
   nvdot_fn nvdot_;
   nvi8dot_fn nvi8dot_;  // AVX-VNNI W4A8 nvfp4 dot (nullptr -> use fp32 nvdot)
   // ModelOpt rows: packed e2m1 [E,2I,H/2], e4m3 scales per 16 along K [E,2I,H/16], fp16 row globals [E,2I]; down likewise with K = I.

@@ -37,11 +37,27 @@ def _env_force() -> bool:
     return os.environ.get("FREETOKEN_FORCE_E4M3_EMU", "").lower() in ("1", "true", "yes", "on")
 
 
+# RDNA4 (gfx1200 / gfx1201) has OCP fp8e4nv conversions and fp8 WMMA, and Triton >= 3.8 compiles tl.dot on fp8e4nv operands for it
+# (bit-exact against the fp32 reference, tests/kernels/test_dsv4_fp8_block_linear.py). Earlier RDNA parts (gfx11xx) have no fp8 and
+# stay on the uint8 emulation. FREETOKEN_E4M3_ROCM_NATIVE=0 turns the native RDNA4 path off.
+_ROCM_NATIVE_ARCHS = ("gfx1200", "gfx1201")
+
+
+# read once at import (a constant, so the jit-cache hash of the kernels that branch on it stays stable)
+_ROCM_NATIVE_ON = os.environ.get("FREETOKEN_E4M3_ROCM_NATIVE", "1").lower() not in ("0", "false", "no", "off")
+
+
 FORCE_EMU = _env_force()
 
 if FORCE_EMU and "TRITON_CACHE_DIR" not in os.environ:
     os.environ["TRITON_CACHE_DIR"] = os.path.join(
         os.path.expanduser("~/.triton"), "cache-e4m3emu")
+
+# The compile-time gate is not part of triton's cache key either, so on ROCm the native and the opt-out (emulated) builds get their
+# own default cache directories: a binary built under one setting is never served under the other for the signature-invariant kernels.
+if torch.version.hip is not None and "TRITON_CACHE_DIR" not in os.environ:
+    os.environ["TRITON_CACHE_DIR"] = os.path.join(
+        os.path.expanduser("~/.triton"), "cache-e4m3rocm-native" if _ROCM_NATIVE_ON else "cache-e4m3rocm-emu")
 
 _native: bool | None = None
 
@@ -60,9 +76,16 @@ def e4m3_native() -> bool:
         if FORCE_EMU:
             _native = False
         elif torch.version.hip is not None:
-            # ROCm reports gfx1101 as capability (11, 0), which is not a CUDA
-            # compute capability and must not select the native fp8e4nv path.
-            _native = False
+            # ROCm reports gfx1101 as capability (11, 0), which is not a CUDA compute capability and must not select the native
+            # fp8e4nv path; judge it by the Triton target (architecture name, RDNA4 only), the same input the compile-time gate
+            # reads. A foreign CUDA target patched in by the cross-compile tests is judged by its compute capability.
+            from triton.runtime import driver
+
+            t = driver.active.get_current_target()
+            if t.backend == "hip":
+                _native = _ROCM_NATIVE_ON and t.arch.split(":")[0] in _ROCM_NATIVE_ARCHS
+            else:
+                _native = int(t.arch) >= 89
         else:
             from freetoken.gpu_select import assigned_visible_gpu
 
@@ -89,7 +112,25 @@ def e4m3_native_cx():
     Delegates to ``target_info`` (reads the active driver's target, so
     cross-compilation tests that patch ``driver.active.get_current_target``
     resolve consistently)."""
-    return not FORCE_EMU and target_info.cuda_capability_geq(8, 9)
+    if FORCE_EMU:
+        return False
+    if target_info.cuda_capability_geq(8, 9):
+        return True
+    t = target_info.current_target()
+    return bool(t is not None and t.backend == "hip" and _ROCM_NATIVE_ON and t.arch.split(":")[0] in _ROCM_NATIVE_ARCHS)
+
+
+@constexpr_function
+def e4m3_cvt_native_cx():
+    """Compile-time: use the hardware fp8e4nv <-> fp32 element conversions? Only where they are fast -- CUDA sm_89+.
+
+    On RDNA4 ``tl.dot`` takes native fp8e4nv operands (3.3x the emulation's GEMM rate at prefill sizes), but Triton's elementwise
+    fp8e4nv conversion costs ~8x the exact bit-trick decode (:func:`e4m3_u8_to_f32`) in the decode GEMV, so those element paths stay
+    on the emulation there. The two are bit-identical (:func:`round_e4m3` / ``e4m3_u8_to_f32`` are validated against the native unit)."""
+    if FORCE_EMU:
+        return False
+    t = target_info.current_target()
+    return bool(t is not None and t.backend == "cuda" and target_info.cuda_capability_geq(8, 9))
 
 
 @jit

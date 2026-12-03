@@ -6,9 +6,21 @@ import torch
 
 from ..registry import LayerKind, register_method
 from ..scheme import MX_GROUP as GROUP, QuantKind
-from .base import BankSpec, ExpertView, fused_piece, is_resident, limit_or_inf, MoEConfig, MoEKernel, MoEMethod
+from .base import BankSpec, ExpertView, fused_piece, is_resident, limit_or_inf, MoEConfig, MoEKernel, MoEMethod, rank_gate_up, rank_k
 
 E8M0 = torch.float8_e8m0fnu
+_DSFP4_DECODE_K_TILE = 256  # the ds_fp4 decode GEMV's K tile (moe/fused_ds_fp4.py BLOCK_SIZE_KB=128 packed bytes)
+
+
+def padded_local_intermediate(intermediate: int, tp_size: int) -> int:
+    """Per-rank intermediate width of gpt-oss MXFP4 experts.
+
+    The checkpoint packs 32 values per scale, so ranks split whole blocks: each takes
+    ``ceil(blocks / tp)`` of them and the last rank zero-pads its short share to the same width.
+    Banks, loader and kernels must agree on this, ``intermediate // tp`` is not block aligned
+    (2880 over 4 ranks is 720 = 22.5 blocks)."""
+    blocks = -(-intermediate // GROUP)
+    return -(-blocks // tp_size) * GROUP
 
 
 class TritonMxfp4MoEKernel(MoEKernel):
@@ -26,10 +38,17 @@ class TritonMxfp4MoEKernel(MoEKernel):
             return "standard MXFP4 kernel has no alpha / beta in its swiglu"
         if cfg.act_block is None:
             return "W4A8 ds_fp4 experts need the fp8 activation quant block"
-        return self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
+        if cfg.tp_size > 1:
+            # Each rank needs whole e8m0 blocks and whole fp8 activation blocks of the down GEMM's K (to match the
+            # reference), and whole K tiles of the decode GEMV (moe/fused_ds_fp4.py: 128 packed bytes = 256 values).
+            w = cfg.local_intermediate
+            if cfg.intermediate % (cfg.tp_size * GROUP) or w % cfg.act_block or w % _DSFP4_DECODE_K_TILE:
+                return (f"intermediate {cfg.intermediate} does not split over TP {cfg.tp_size} into whole {GROUP}-wide "
+                        f"scale blocks, {cfg.act_block}-wide activation blocks and {_DSFP4_DECODE_K_TILE}-wide decode tiles")
+        return self._common_reject(cfg, tp_ok=True, cpu_ok=True, plain_silu_only=False)
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
-        i, h = cfg.intermediate, cfg.hidden
+        i, h = cfg.local_intermediate, cfg.hidden  # this rank's slice of the intermediate under TP
         return {
             "gate_up": BankSpec((2 * i, h // 2), torch.uint8),
             "gate_up_scale": BankSpec((2 * i, h // GROUP), E8M0),
@@ -38,10 +57,11 @@ class TritonMxfp4MoEKernel(MoEKernel):
         }
 
     def pack(self, pieces, cfg: MoEConfig, out):
-        out["gate_up"].copy_(fused_piece(pieces, "gate_up").view(torch.uint8))
-        out["gate_up_scale"].copy_(fused_piece(pieces, "gate_up_scale").view(E8M0))
-        out["down"].copy_(pieces["down"].view(torch.uint8))
-        out["down_scale"].copy_(pieces["down_scale"].view(E8M0))
+        # TP: this rank's gate and up rows, and its stretch of down's K (2 e2m1 per byte, one e8m0 per 32)
+        out["gate_up"].copy_(rank_gate_up(fused_piece(pieces, "gate_up"), cfg).view(torch.uint8))
+        out["gate_up_scale"].copy_(rank_gate_up(fused_piece(pieces, "gate_up_scale"), cfg).view(E8M0))
+        out["down"].copy_(rank_k(pieces["down"], cfg, 2).view(torch.uint8))
+        out["down_scale"].copy_(rank_k(pieces["down_scale"], cfg, GROUP).view(E8M0))
         return {}
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
@@ -70,7 +90,7 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         return None
 
     def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
-        i, h = cfg.local_intermediate, cfg.hidden
+        i, h = padded_local_intermediate(cfg.intermediate, cfg.tp_size), cfg.hidden
         return {
             "gate_up": BankSpec((h // 2, 2 * i), torch.uint8),
             "gate_up_scale": BankSpec((h // GROUP, 2 * i), torch.uint8),

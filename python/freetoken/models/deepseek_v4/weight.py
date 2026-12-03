@@ -72,7 +72,46 @@ def _dequant_fp8_block(weight: torch.Tensor, scale: torch.Tensor, block: int = 1
     return (weight.to(torch.float32) * s).to(torch.bfloat16)
 
 
+# Tensor parallelism: which resident tensors each rank keeps a slice of. Query heads (wq_b rows) and the output
+# groups they feed (wo_a rows, wo_b columns, one attn_sink per head) split together, the shared expert splits like any
+# SwiGLU MLP (w1 / w3 rows, w2 columns), the embedding and head by vocab rows. FP8 block scales (128 x 128) follow their
+# weight. Everything else -- wq_a, wkv, the compressor and the indexer (its own wq_b included), norms, gates, the
+# hyper-connection mixers -- is replicated.
+_TP_ROWS = re.compile(r"^model\.layers\.\d+\.(attn\.wq_b|attn\.wo_a|ffn\.shared_experts\.w[13])(\.weight|\.weight_scale_inv)?$")
+_TP_COLS = re.compile(r"^model\.layers\.\d+\.(attn\.wo_b|ffn\.shared_experts\.w2)\.(weight|weight_scale_inv)$")
+_TP_VECTOR = re.compile(r"^model\.layers\.\d+\.attn\.attn_sink$")
+_TP_VOCAB = ("model.embed.weight", "model.head.weight")
+
+
+def shard_for_tp(name: str, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
+    """This rank's slice of a resident tensor (the whole tensor when it is replicated or ``size == 1``)."""
+    if size == 1:
+        return tensor
+    if _TP_ROWS.match(name) or _TP_VECTOR.match(name) or name in _TP_VOCAB:
+        dim = 0
+    elif _TP_COLS.match(name):
+        dim = 1
+    else:
+        return tensor
+    n = tensor.shape[dim]
+    if n % size:
+        raise ValueError(f"DeepSeek-V4 TP={size}: {name} {tuple(tensor.shape)} does not split along dim {dim}")
+    w = n // size
+    return tensor.narrow(dim, rank * w, w).contiguous()
+
+
 def iter_weights(
+    model_path: str,
+    device,
+    **kwargs,
+):
+    """``_iter_weights_full`` cut to this TP rank's slices (``shard_for_tp``)."""
+    tp = get_tp_info()
+    for name, tensor in _iter_weights_full(model_path, device, **kwargs):
+        yield name, shard_for_tp(name, tensor, tp.rank, tp.size)
+
+
+def _iter_weights_full(
     model_path: str,
     device,
     *,
@@ -242,8 +281,7 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, parallel: bo
     ``_scale`` companions (``w1`` / ``w3`` / ``w2``). The MTP layer's experts are skipped."""
     if kind is not QuantKind.MXFP4:
         return None
-    if get_tp_info().size > 1:
-        raise NotImplementedError("DeepSeek-V4 expert banks support TP=1 only")
+    # Under TP the pieces stay whole; the expert quant method keeps this rank's slice when it packs them.
     from freetoken.models.weight import iter_expert_tensors_parallel
     from freetoken.moe.expert_pieces import per_expert_pieces
 

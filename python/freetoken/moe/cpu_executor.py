@@ -21,7 +21,9 @@ import weakref
 
 import torch
 
+from freetoken.distributed import get_tp_info, try_get_tp_info
 from freetoken.kernel.pinned import alloc_pinned_tensor
+from freetoken.moe import host_numa
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
@@ -47,6 +49,14 @@ logger = init_logger(__name__)
 # Caveat: the coordinator busy-polls one core while decode traffic flows (idle backoff
 # otherwise); FREETOKEN_CPU_MOE_FLAG_SYNC=0 opts out entirely.
 _FLAG_SYNC = os.getenv("FREETOKEN_CPU_MOE_FLAG_SYNC", "1") != "0"
+# The publish/combine kernels move the step's rows and ring the doorbell from one kernel. With
+# D2H/H2D copy nodes in a graph, replay on some amdgpu drivers lets the doorbell reach the CPU
+# before the input copy has landed, so every replay computes the previous step's routing.
+# FREETOKEN_CPU_MOE_KERNEL_IO=0 falls back to the copies.
+_KERNEL_IO = os.getenv("FREETOKEN_CPU_MOE_KERNEL_IO", "1") != "0"
+# Worker 0 answers the doorbell itself instead of a coordinator thread on a core of its own, which gives every core to the
+# workers (it matters most with several TP ranks, each of which would otherwise lose one). FREETOKEN_CPU_MOE_INLINE_COORD=0 keeps the thread.
+_INLINE_COORD = os.getenv("FREETOKEN_CPU_MOE_INLINE_COORD", "1") != "0"
 # Pool threads spin up to 50 ms before they park. FREETOKEN_CPU_MOE_SPIN=0 opts out.
 _SPIN_WAIT = os.getenv("FREETOKEN_CPU_MOE_SPIN", "1") != "0"
 # ds_fp4 runs its input FP8 round-trip on the GPU when it can; tests turn this off to compare against the CPU round-trip.
@@ -122,8 +132,20 @@ def _spin_wait_ok(core_ids: list[int], coord_core: int) -> bool:
     return len(spare) >= 2
 
 
-def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
+def _parse_cpu_list(spec: str) -> list[int]:
+    cpus: list[int] = []
+    for part in spec.split(","):
+        lo, _, hi = part.strip().partition("-")
+        cpus.extend(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def resolve_threads_and_affinity(requested: int, rank: int = 0, world: int = 1) -> tuple[int, list[int]]:
     """Return (num_threads, core_ids) for the worker pool.
+
+    With ``world`` > 1 TP ranks each run a pool of their own, so rank ``rank`` takes the
+    ``rank``-th contiguous slice of the physical cores (contiguous cores share a NUMA node and
+    CCD): pools on the same cores would fight over them and the spin barriers would stall.
 
     ``requested == 0`` -> one thread per physical core, pinned to it (best for the
     bandwidth-bound GEMV: SMT siblings only contend for a core's load ports and the
@@ -132,19 +154,39 @@ def resolve_threads_and_affinity(requested: int) -> tuple[int, list[int]]:
     (so distinct hardware threads are used before any core is doubled up).
     """
     reps = physical_core_cpus()
+    explicit = os.environ.get("FREETOKEN_CPU_MOE_CORES")  # "0-15,32-39;16-31,40-47": each rank's cores, for experiments
+    if explicit and world > 1:
+        lists = explicit.split(";")
+        if len(lists) != world:
+            raise ValueError(f"FREETOKEN_CPU_MOE_CORES needs {world} ';'-separated core lists, got {len(lists)}")
+        reps = _parse_cpu_list(lists[rank])
+    elif world > 1 and host_numa.pool_nodes():
+        mine = set().union(*(host_numa.node_cpus(n) for n in host_numa.pool_nodes()))
+        reps = [c for c in reps if c in mine] or reps
+    elif world > 1:
+        per = max(1, len(reps) // world)
+        reps = reps[rank * per : (rank + 1) * per] or reps[-per:]
     if requested and requested > 0:
         n = int(requested)
         try:
             allowed = sorted(os.sched_getaffinity(0))
         except AttributeError:
             allowed = list(range(os.cpu_count() or 1))
-        # physical-core reps first, then the rest of the logical CPUs.
-        order = reps + [c for c in allowed if c not in set(reps)]
+        # physical-core reps first, then the rest of the logical CPUs (never another rank's cores).
+        rest = [c for c in allowed if c not in set(reps)] if world == 1 else []
+        order = reps + rest
         if not order:
             order = [0]
         core_ids = [order[i % len(order)] for i in range(n)]
         return n, core_ids
     return len(reps), list(reps)
+
+
+def numa_groups_of_pool(requested: int, rank: int = 0, world: int = 1) -> list[int]:
+    """NUMA nodes of this rank's pool cores, ascending: the CPU pool's groups under --moe-cpu-shard numa."""
+    _, cores = resolve_threads_and_affinity(requested, rank, world)
+    node_of = {c: n for n in host_numa.online_nodes() for c in host_numa.node_cpus(n)}
+    return sorted({node_of[c] for c in cores if c in node_of})
 
 
 class CpuMoeExecutor:
@@ -165,7 +207,12 @@ class CpuMoeExecutor:
         swiglu_limit: float | None = None,
         fmt: str | None = None,
         act_block: int | None = None,
+        whole_host: bool = False,
+        pool_cores: list[int] | None = None,
+        slices: int = 1,
     ) -> None:
+        """``whole_host``: one pool on every allowed core even under TP; ``pool_cores``: exactly these cores;
+        ``slices``: the banks hold that many TP slices of every expert back to back (decoupled HTP, nvfp4 only)."""
         from freetoken.kernel import _cpu_moe
         from freetoken.moe.legacy_format import canonical_role
 
@@ -207,6 +254,11 @@ class CpuMoeExecutor:
         banks, options, (self.H, self.I) = self._resolve_banks(
             {canonical_role(name): per_layer for name, per_layer in cache.bank_sources.items()}, fmt
         )
+        if slices > 1:
+            if fmt != "nvfp4":
+                raise NotImplementedError(f"sliced CPU MoE banks are nvfp4 only, not {fmt}")
+            options = {**options, "slices": slices, "slice_experts": self.num_experts}
+            self.I *= slices
 
         # ds_fp4: the reference FP8 activation round-trip is a scalar per-element chain
         # that the C++ side runs single-threaded on the CUDA host-callback thread --
@@ -241,9 +293,14 @@ class CpuMoeExecutor:
         # ROCm 7.14 returns wrong results when it replays host-function nodes, so there only the doorbell is graph-safe.
         self._graph_capture_safe = self._flag_sync or _cpu_moe.host_func_capture_safe()
 
-        nthreads, core_ids = resolve_threads_and_affinity(num_threads)
+        tp = get_tp_info() if try_get_tp_info() is not None and not whole_host else None
+        if pool_cores:
+            nthreads, core_ids = len(pool_cores), list(pool_cores)
+        else:
+            nthreads, core_ids = resolve_threads_and_affinity(num_threads, tp.rank if tp else 0, tp.size if tp else 1)
         coord_core = -1
-        if self._flag_sync and num_threads == 0 and nthreads > 2:
+        self._inline_coord = self._flag_sync and _INLINE_COORD
+        if self._flag_sync and not self._inline_coord and num_threads == 0 and nthreads > 2:
             # Auto sizing: give the coordinator the last physical core instead of
             # oversubscribing (workers drop from N to N-1).
             coord_core = core_ids[-1]
@@ -261,6 +318,11 @@ class CpuMoeExecutor:
             "w": alloc_io(self.max_tokens, self.top_k, dtype=torch.float32),
             "y": alloc_io(self.max_tokens, self.H, dtype=torch.bfloat16),
         }
+        thread_groups: list[int] = []
+        shard_groups = host_numa.bank_groups()
+        if shard_groups:
+            node_of = {c: i for i, grp in enumerate(shard_groups) for n in grp for c in host_numa.node_cpus(n)}
+            thread_groups = [node_of.get(c, 0) for c in core_ids]
         self._ext = _cpu_moe.CpuMoeExecutor(
             num_threads=nthreads,
             num_layers=self.num_layers,
@@ -281,6 +343,7 @@ class CpuMoeExecutor:
             ids_ptr=self._io["ids"].data_ptr(),
             w_ptr=self._io["w"].data_ptr(),
             y_ptr=self._io["y"].data_ptr(),
+            thread_groups=thread_groups,
         )
         self.num_threads = nthreads
         self.core_ids = core_ids
@@ -288,7 +351,7 @@ class CpuMoeExecutor:
         self.spin_wait = _spin_wait_ok(core_ids, coord_core)
         self._ext.set_spin_wait(self.spin_wait)
 
-        spare = len(physical_core_cpus()) - nthreads - (1 if coord_core >= 0 else 0) - 1
+        spare = len(physical_core_cpus()) // (tp.size if tp else 1) - nthreads - (1 if coord_core >= 0 else 0) - 1
         clamp = max(1, min(torch.get_num_threads(), spare))
         if clamp < torch.get_num_threads():
             logger.info_rank0(
@@ -304,11 +367,15 @@ class CpuMoeExecutor:
         # stream and raise_if_unhealthy() turns the step into a loud error instead of silent
         # stale output (flag_sync itself was decided above, before thread sizing).
         self._unhealthy = False
+        self._seen_evictions = 0
+        self._last_evict_log = float("-inf")
         self._kernel_io = False
         if self._flag_sync:
-            self._ext.start_flag_coordinator(self._coord_core)
-            # ROCm keeps the copies until the kernel IO has been checked on AMD GPUs.
-            if torch.version.hip is None:
+            if self._inline_coord:
+                self._ext.start_inline_coordinator()
+            else:
+                self._ext.start_flag_coordinator(self._coord_core)
+            if _KERNEL_IO:
                 reason = _cpu_moe.kernel_io_probe(torch.cuda.current_stream().cuda_stream)
                 if reason:
                     logger.warning_rank0(f"cpu-moe kernel IO unavailable ({reason}); using D2H/H2D copies around the doorbell")
@@ -339,6 +406,8 @@ class CpuMoeExecutor:
             f"top_k={self.top_k} act={activation} max_tokens={self.max_tokens} "
             f"spin_wait={self.spin_wait} "
             f"handshake={'kernel' if self._kernel_io else 'memop' if self._flag_sync else 'host-func'}"
+            f"{' inline' if self._inline_coord else ''}"
+            f"{f' numa_groups={self._ext.num_groups()}' if thread_groups else ''}"
         )
 
     def _make_table(self, layers: list[torch.Tensor]) -> torch.Tensor:
@@ -592,6 +661,7 @@ class CpuMoeExecutor:
         (independent, us-scale) pending windows under heavy external load, but a
         coordinator that made progress in between is alive by definition. ``suspect``
         holds (first_seen, served_at_first_sight) and persists across ticks."""
+        self._log_evictions()
         if not self._ext.flag_pending():
             suspect.clear()
             return
@@ -609,6 +679,19 @@ class CpuMoeExecutor:
         self._unhealthy = True
         self._ext.poison_flag()  # after the mark: unblock the stream into a checked failure
         suspect.clear()
+
+    def _log_evictions(self) -> None:
+        """Say once a minute at most that the pool dropped workers whose cores another process shares."""
+        evicted = self._ext.demotions()
+        now = time.monotonic()
+        if evicted == self._seen_evictions or now - self._last_evict_log < 60.0:
+            return
+        logger.warning(
+            f"cpu-moe pool: {evicted - self._seen_evictions} worker(s) were taken out because another process "
+            f"keeps interrupting their cores ({self._ext.active_threads()}/{self.num_threads} active); "
+            "pin the server to idle cores (taskset / numactl) to keep every worker"
+        )
+        self._seen_evictions, self._last_evict_log = evicted, now
 
     def raise_if_unhealthy(self) -> None:
         """Raise if the flag watchdog fired (a doorbell stayed unanswered because the

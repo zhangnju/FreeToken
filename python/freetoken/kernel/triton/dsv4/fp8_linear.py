@@ -24,6 +24,8 @@ Assumes ``K % block == 0`` and ``N % block == 0`` (true for every DeepSeek-V4 / 
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -31,6 +33,7 @@ import triton.language as tl
 from freetoken.kernel.triton.e4m3_compat import (
     e4m3_act_dtype,
     e4m3_kernel_view,
+    e4m3_cvt_native_cx,
     e4m3_native_cx,
     e4m3_u8_to_f32,
     round_e4m3,
@@ -132,7 +135,7 @@ def _act_quant_inplace_kernel(
     q = tl.clamp(x / s[:, None], FP8_MIN, FP8_MAX)
     if FP4:
         q = _round_fp4(q)
-    elif e4m3_native_cx():
+    elif e4m3_cvt_native_cx():
         q = q.to(tl.float8e4nv).to(tl.float32)
     else:
         q = round_e4m3(q)
@@ -328,10 +331,11 @@ def _fp8_gemv_kernel(
         offs_k = k_start + k0 + tl.arange(0, BLOCK_K)
         # --- the weight tile, dequantized per slab (read once for every activation row) ---
         w_ptrs = w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk
-        if e4m3_native_cx():
+        if e4m3_cvt_native_cx():
             w = tl.load(w_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
         else:
-            w = e4m3_u8_to_f32(tl.load(w_ptrs, mask=n_mask[:, None], other=0))
+            # the uint8 view (emulated parts), or the fp8 pointer on RDNA4 read back as its bits: exact bit-trick decode
+            w = e4m3_u8_to_f32(tl.load(w_ptrs, mask=n_mask[:, None]).to(tl.uint8, bitcast=True))  # masked rows are never stored
         kb = (k_start + k0) // SLAB + tl.arange(0, NSLAB)
         sb_code = tl.load(sb_ptr + sn[:, None] * stride_sbn + kb[None, :] * stride_sbk, mask=n_mask[:, None], other=0)
         scb = tl.exp2(sb_code.to(tl.float32) - 127.0)  # [BLOCK_N, NSLAB]
@@ -343,7 +347,7 @@ def _fp8_gemv_kernel(
                     amax = tl.maximum(tl.max(tl.abs(xs), axis=1), 1e-4)
                     sa = tl.exp2(_log2_ceil(amax * (1.0 / 448.0)).to(tl.float32))  # [NSLAB]
                     q = tl.clamp(xs / sa[:, None], -448.0, 448.0)
-                    if e4m3_native_cx():
+                    if e4m3_cvt_native_cx():
                         q = q.to(tl.float8e4nv).to(tl.float32)
                     else:
                         q = round_e4m3(q).to(tl.float32)
@@ -375,8 +379,18 @@ def _splitk_reduce_kernel(part_ptr, out_ptr, M, N, SPLIT_K: tl.constexpr,
 
 _GEMV_BLOCK_N = 32
 _GEMV_NARROW_BLOCK_N = 8
-def _gemv_cfg(N: int, K: int, slab: int, sm_count: int) -> tuple[int, int, int, int]:
+_GEMV_NEW = os.environ.get("FREETOKEN_GEMV_NEW", "1") != "0"  # the swept narrow-projection configs (0: the generic choice only)
+
+
+def _gemv_cfg(N: int, K: int, slab: int, sm_count: int, M: int = 1) -> tuple[int, int, int, int]:
     """Choose whole scale tiles and enough independent programs to cover the device."""
+    if _GEMV_NEW and N <= 2048 and K % 2048 == 0 and slab <= 512:
+        # Narrow projections of the DSV4 decode (wq_a, wkv, the shared expert's w1|w3 at TP4). Swept on gfx1201: one row-light program per
+        # 8 (4 for N=512) rows with the widest K tile and no split at M=1 -- 25-30% faster than the generic split-K choice below; at M>1
+        # the row loop is the long part, so split K four ways. (Larger N already runs at ~650 GB/s and keeps the generic choice.)
+        if M == 1:
+            return (8 if N >= 1024 else 4), 512, 1, 4
+        return (32 if N >= 1024 else 16), 512, 4, 4
     block_k = next((bk for bk in (512, 256, 128) if bk >= slab and K % bk == 0), slab)
     if triton.cdiv(N, _GEMV_BLOCK_N) >= sm_count:
         return _GEMV_BLOCK_N, block_k, 1, 4
@@ -390,8 +404,14 @@ def _gemv_cfg(N: int, K: int, slab: int, sm_count: int) -> tuple[int, int, int, 
 GEMV_MAX_M = 4  # bound the unrolled row loop's register footprint
 
 
+GEMV_CHUNK_MAX_ROWS = 8  # up to here a decode batch runs the GEMV in GEMV_MAX_M-row chunks (the weight tile re-reads
+# from cache); beyond it the tensor-core GEMM wins. Measured on gfx1201: at M=8 the GEMM path costs 130-185 us for a
+# 2-16 MB projection, the chunked GEMV 44-82 us.
+
+
 def _fp8_gemv(
     x: torch.Tensor, weight: torch.Tensor, sb: torch.Tensor, out_dtype: torch.dtype, block: int, *, groups: int = 1, quant_act: bool = True,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``x [M, groups, K]`` bf16 x block-diagonal ``weight [groups * N, K]`` fp8 -> ``[M, groups * N]``
     in ``out_dtype`` (``M <= GEMV_MAX_M``). ``quant_act`` applies the reference fp8 activation quant
@@ -402,8 +422,9 @@ def _fp8_gemv(
     M = x.shape[0]
     assert 1 <= M <= GEMV_MAX_M, M
     block_m = triton.next_power_of_2(M)
-    block_n, block_k, split_k, num_warps = _gemv_cfg(GN, K, block, torch.cuda.get_device_properties(x.device).multi_processor_count)
-    out = torch.empty((M, GN), dtype=out_dtype, device=x.device)
+    block_n, block_k, split_k, num_warps = _gemv_cfg(GN, K, block, torch.cuda.get_device_properties(x.device).multi_processor_count, M)
+    if out is None:
+        out = torch.empty((M, GN), dtype=out_dtype, device=x.device)
     part = out if split_k == 1 else torch.empty((split_k, M, GN), dtype=torch.float32, device=x.device)
     _fp8_gemv_kernel[(triton.cdiv(N, block_n), split_k, groups)](
         x, weight, sb, out, part, M, N, K,
@@ -486,9 +507,17 @@ def block_fp8_linear(
     w = e4m3_kernel_view(weight)
 
     x2d = x.reshape(-1, K)
-    if x2d.shape[0] == 1:
-        # decode: one kernel quantizes the activation rows and streams the weight once
-        out = _fp8_gemv(x2d.contiguous(), w, sb, compute_dtype, block).reshape(*lead, N)
+    rows = x2d.shape[0]
+    if rows <= GEMV_CHUNK_MAX_ROWS:
+        # decode: one kernel quantizes the activation rows and streams the weight once (per GEMV_MAX_M rows)
+        x2d = x2d.contiguous()
+        if rows <= GEMV_MAX_M:
+            out = _fp8_gemv(x2d, w, sb, compute_dtype, block)
+        else:
+            out = torch.empty((rows, N), dtype=compute_dtype, device=x.device)
+            for i in range(0, rows, GEMV_MAX_M):
+                _fp8_gemv(x2d[i:i + GEMV_MAX_M], w, sb, compute_dtype, block, out=out[i:i + GEMV_MAX_M])
+        out = out.reshape(*lead, N)
         if bias is not None:
             out = out + bias.to(out.dtype)
         return out
@@ -516,4 +545,4 @@ def block_fp8_linear(
     return out
 
 
-__all__ = ["block_fp8_linear", "act_quant_fp8", "act_quant_fp8_inplace", "fp4_act_quant_inplace", "grouped_w8a16_gemv", "dequant_block_fp8", "GEMV_MAX_M"]
+__all__ = ["block_fp8_linear", "act_quant_fp8", "act_quant_fp8_inplace", "fp4_act_quant_inplace", "grouped_w8a16_gemv", "dequant_block_fp8", "GEMV_MAX_M", "GEMV_CHUNK_MAX_ROWS"]

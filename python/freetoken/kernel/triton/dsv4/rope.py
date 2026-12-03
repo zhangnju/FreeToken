@@ -21,13 +21,14 @@ import triton.language as tl
 
 @triton.jit
 def _rope_decode_kernel(
-    x_ptr, freqs_ptr,
+    x_ptr, freqs_ptr, pos_ptr,
     rope_dim,
     stride_x_batch, stride_x_head, stride_x_dim,
     stride_freq_pos, stride_freq_dim,
     IS_INVERSE: tl.constexpr,
     IS_3D: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_POS: tl.constexpr,
 ):
     pid_batch = tl.program_id(0)
     pid_head = tl.program_id(1)
@@ -42,8 +43,10 @@ def _rope_decode_kernel(
     x_real = tl.load(x_ptr + offs_real, mask=mask, other=0.0).to(tl.float32)
     x_imag = tl.load(x_ptr + offs_imag, mask=mask, other=0.0).to(tl.float32)
 
-    f_off_real = pid_batch * stride_freq_pos + offs_pair * 2 * stride_freq_dim
-    f_off_imag = pid_batch * stride_freq_pos + (offs_pair * 2 + 1) * stride_freq_dim
+    # USE_POS: ``freqs_ptr`` is the full (cos, sin) table and the row's frequencies are ``freqs[pos[b]]``; otherwise already gathered per row
+    f_row = tl.load(pos_ptr + pid_batch).to(tl.int64) if USE_POS else pid_batch
+    f_off_real = f_row * stride_freq_pos + offs_pair * 2 * stride_freq_dim
+    f_off_imag = f_row * stride_freq_pos + (offs_pair * 2 + 1) * stride_freq_dim
     f_real = tl.load(freqs_ptr + f_off_real, mask=mask, other=0.0)
     f_imag = tl.load(freqs_ptr + f_off_imag, mask=mask, other=0.0)
 
@@ -75,13 +78,34 @@ def rope_decode_inplace(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool 
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2).contiguous()  # [B, rope_dim] (cos,sin)
     grid = (B, H, triton.cdiv(rope_dim // 2, 128))
     _rope_decode_kernel[grid](
-        xv, freqs_real,
+        xv, freqs_real, freqs_real,
         rope_dim,
         xv.stride(0), xv.stride(1) if is_3d else 0, xv.stride(-1),
         freqs_real.stride(0), freqs_real.stride(1),
-        IS_INVERSE=inverse, IS_3D=is_3d, BLOCK_SIZE=128,
+        IS_INVERSE=inverse, IS_3D=is_3d, BLOCK_SIZE=128, USE_POS=False,
     )
     return x
 
 
-__all__ = ["rope_decode_inplace"]
+def rope_decode_pos_inplace(x: torch.Tensor, freqs_real: torch.Tensor, pos: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+    """:func:`rope_decode_inplace` with the frequency gather folded in: ``freqs_real`` is the whole ``[max_pos, rope_dim]`` fp32 (cos, sin)
+    interleaved table and row ``b`` rotates by ``freqs_real[pos[b]]`` (no index_select, no complex view / copy launches)."""
+    xv = x.squeeze(1)
+    is_3d = xv.ndim == 3
+    if is_3d:
+        B, H, rope_dim = xv.shape
+    else:
+        B, rope_dim = xv.shape
+        H = 1
+    grid = (B, H, triton.cdiv(rope_dim // 2, 128))
+    _rope_decode_kernel[grid](
+        xv, freqs_real, pos,
+        rope_dim,
+        xv.stride(0), xv.stride(1) if is_3d else 0, xv.stride(-1),
+        freqs_real.stride(0), freqs_real.stride(1),
+        IS_INVERSE=inverse, IS_3D=is_3d, BLOCK_SIZE=128, USE_POS=True,
+    )
+    return x
+
+
+__all__ = ["rope_decode_inplace", "rope_decode_pos_inplace"]

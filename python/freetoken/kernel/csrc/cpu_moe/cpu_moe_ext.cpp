@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
@@ -59,6 +62,23 @@ inline void pin_this_thread(int cpu) {
 #else
   (void)cpu;
 #endif
+}
+
+inline int64_t now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// True once the process's main thread has exited while other threads live on (a zombie leader).
+// Nothing is left to serve, and spinning pool threads would otherwise burn their cores forever.
+inline bool leader_gone() {
+  char buf[512];
+  FILE* f = std::fopen("/proc/self/stat", "r");
+  if (f == nullptr) return false;
+  const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+  std::fclose(f);
+  buf[n] = 0;
+  const char* p = std::strrchr(buf, ')');
+  return p != nullptr && p[1] == ' ' && (p[2] == 'Z' || p[2] == 'X');
 }
 
 inline void cpu_relax() {
@@ -134,6 +154,31 @@ struct CpuMoeExecutor {
   std::mutex sync_mtx;
   std::condition_variable sync_cv;
 
+  // Straggler eviction. One worker whose core another process shares gets descheduled for a whole
+  // timeslice (~3 ms) now and then, and every barrier waits for it. Each task records when the
+  // workers arrive; a worker that is repeatedly late is taken out of the pool (the others claim its
+  // items) and retried after a probation that doubles each time it is evicted again.
+  struct alignas(64) Member {
+    std::atomic<bool> active{true};
+    std::atomic<int> stall_us{0};  // test hook: stand in for a descheduled worker
+    std::atomic<int64_t> arr1{0}, arr2{0};  // arrival at the pass barrier / at the end of the task
+    uint64_t join_gen = 0;  // generation an evicted worker rejoins after (written before `active`)
+    int64_t strikes = 0 /* lost ns */, rejoin_ns = 0, probation_ms = 2000, last_rejoin_ns = 0;
+  };
+  // Tunable through FREETOKEN_CPU_MOE_LATE_NS / _EVICT_NS / _ALLOWANCE_SHIFT.
+  int64_t kLateNs = 150'000;       // arriving this long after the median counts as lost time
+  int64_t kEvictNs = 4'000'000;    // lost time a worker may bank before it is evicted
+  int64_t kAllowanceShift = 5;     // each task forgives 1/32 of its length: a worker costing under ~3% of the pool is kept
+  static constexpr int64_t kColdGapNs = 2'000'000;  // a task this long after the last one measures wake latency, not contention
+  std::unique_ptr<Member[]> members;
+  std::atomic<int> task_threads{0};  // workers taking part in the current task, fixed at submit
+  std::atomic<int64_t> demotions{0};
+  std::mutex inactive_mtx;
+  std::condition_variable inactive_cv;
+  bool evict_enabled = true;
+  int64_t task_start_ns = 0, last_end_ns = 0;
+  std::vector<int64_t> scratch1, scratch2;
+
   std::atomic<bool> stop{false};  // spinning workers read it without the lock
   uint64_t cur_gen = 0;
   MoeTask cur_task{};
@@ -151,6 +196,22 @@ struct CpuMoeExecutor {
   std::atomic<int64_t> p2_next{0};
   std::atomic<int64_t> prt_next{0};  // intermediate-row prep phase (prep_inter)
   int64_t p1_total = 0, p2_total = 0, prt_total = 0;
+  // NUMA groups. With more than one, group g owns the g-th slice of every expert's intermediate rows (pass 1) and of every
+  // output row (pass 2): its pages sit on its node and its threads run those blocks first, so the reads stay node-local and
+  // every group has the same share of work whatever the routing. A thread whose own slice is done takes blocks of the others.
+  struct alignas(64) GroupQueue {
+    std::atomic<int64_t> p1_next{0}, p2_next{0};
+    int64_t p1_total = 0, p2_total = 0;
+    int ib0 = 0, nib = 0, hb0 = 0, nhb = 0;  // block ranges
+  };
+  int num_groups = 1;
+  std::vector<int> thread_group;  // worker tid -> group
+  std::unique_ptr<GroupQueue[]> gq;
+  // K-split formats (fmt->splits_k()): every group runs every block over its slice of K; the partials are added afterwards.
+  bool k_split = false;
+  std::vector<float> kpart1, kpart2;  // [group][max_tokens * top_k][2I] gate/up dots, [group][max_tokens * top_k][H] down outputs
+  alignas(64) std::atomic<int64_t> fin1_next{0};
+  std::atomic<int64_t> fin2_next{0};
   std::atomic<int> done_count{0};
   std::atomic<int> bar_count{0};
   std::atomic<int> bar_sense{0};
@@ -162,6 +223,10 @@ struct CpuMoeExecutor {
   std::unique_ptr<KernelIo> kernel_io;  // replaces the copies around the doorbell once enable_kernel_io() runs
   std::thread coord_thread;
   std::atomic<bool> coord_stop{false};
+  // Inline coordinator: worker 0 polls the doorbell itself when it has nothing to do and the last worker of a doorbell task rings
+  // done, so no thread or core is set aside for the handshake (a dedicated coordinator costs one worker per TP rank).
+  std::atomic<bool> inline_coord{false};
+  std::atomic<bool> doorbell_task{false};  // the task in flight came from the doorbell; its last worker answers it
   std::atomic<int64_t> flag_served{0};  // completed doorbells (tests, watchdog)
   std::map<uint64_t, HostTask> host_tasks;  // host-function userData, keyed by doorbell word (graph-stable)
 
@@ -171,7 +236,7 @@ struct CpuMoeExecutor {
                  std::map<std::string, uint64_t> banks, std::map<std::string, int64_t> options,
                  double swiglu_alpha_, double swiglu_limit_,
                  std::vector<int> core_ids_, uintptr_t x_ptr, uintptr_t ids_ptr, uintptr_t w_ptr,
-                 uintptr_t y_ptr)
+                 uintptr_t y_ptr, std::vector<int> thread_groups_ = {})
       : num_layers(num_layers_),
         num_experts(num_experts_),
         apply_on_input(apply_router_weight_on_input != 0),
@@ -190,6 +255,35 @@ struct CpuMoeExecutor {
     n_iblk = (params.I + kRowBlock - 1) / kRowBlock;
     n_hblk = (params.H + kRowBlock - 1) / kRowBlock;
     g_scratch.assign(static_cast<size_t>(params.max_tokens) * params.top_k * params.I, 0);
+    if (!thread_groups_.empty()) {
+      if (static_cast<int>(thread_groups_.size()) != num_threads) throw std::invalid_argument("thread_groups needs one entry per worker");
+      num_groups = *std::max_element(thread_groups_.begin(), thread_groups_.end()) + 1;
+      if (num_groups > 32) throw std::invalid_argument("CPU MoE supports at most 32 NUMA groups");
+    }
+    if (num_groups > 1) {
+      thread_group = std::move(thread_groups_);
+      gq = std::make_unique<GroupQueue[]>(num_groups);
+      for (int g = 0; g < num_groups; ++g) {
+        gq[g].ib0 = static_cast<int>(static_cast<int64_t>(g) * n_iblk / num_groups);
+        gq[g].nib = static_cast<int>(static_cast<int64_t>(g + 1) * n_iblk / num_groups) - gq[g].ib0;
+        gq[g].hb0 = static_cast<int>(static_cast<int64_t>(g) * n_hblk / num_groups);
+        gq[g].nhb = static_cast<int>(static_cast<int64_t>(g + 1) * n_hblk / num_groups) - gq[g].hb0;
+      }
+      k_split = fmt->splits_k();
+      if (k_split) {
+        const size_t routes = static_cast<size_t>(params.max_tokens) * params.top_k;
+        kpart1.assign(num_groups * routes * 2 * params.I, 0.0f);
+        kpart2.assign(num_groups * routes * params.H, 0.0f);
+      }
+    }
+    members = std::make_unique<Member[]>(num_threads);
+    task_threads.store(num_threads);
+    scratch1.resize(num_threads);
+    scratch2.resize(num_threads);
+    if (const char* e = std::getenv("FREETOKEN_CPU_MOE_EVICT")) evict_enabled = std::atoi(e) != 0;
+    if (const char* e = std::getenv("FREETOKEN_CPU_MOE_LATE_NS")) kLateNs = std::atoll(e);
+    if (const char* e = std::getenv("FREETOKEN_CPU_MOE_EVICT_NS")) kEvictNs = std::atoll(e);
+    if (const char* e = std::getenv("FREETOKEN_CPU_MOE_ALLOWANCE_SHIFT")) kAllowanceShift = std::atoll(e);
     for (int t = 0; t < num_threads; ++t)
       workers.emplace_back([this, t] { worker_loop(t); });
   }
@@ -206,8 +300,14 @@ struct CpuMoeExecutor {
       stop = true;
     }
     task_cv.notify_all();
+    {
+      std::lock_guard<std::mutex> lk(inactive_mtx);
+    }
+    inactive_cv.notify_all();
     for (auto& th : workers)
       if (th.joinable()) th.join();
+    // a replay caught mid-shutdown must not stall until the watchdog fires
+    if (inline_coord.load() && gpu_sync) gpu_sync->cpu_done();
   }
 
   MoeTask task(int layer_id, int num_tokens) const {
@@ -229,7 +329,7 @@ struct CpuMoeExecutor {
 
   void barrier(int& local_sense) {
     local_sense ^= 1;
-    if (bar_count.fetch_add(1) + 1 == num_threads) {
+    if (bar_count.fetch_add(1) + 1 == task_threads.load(std::memory_order_relaxed)) {
       bar_count.store(0);
       bar_sense.store(local_sense);
     } else {
@@ -238,10 +338,10 @@ struct CpuMoeExecutor {
   }
 
   // Pass 1 item p = one kRowBlock block of one (token, route)'s intermediate row.
-  void do_pass1(const MoeTask& t, int64_t p) {
+  void do_pass1(const MoeTask& t, int64_t p) { do_pass1_item(t, p / n_iblk, p % n_iblk); }
+
+  void do_pass1_item(const MoeTask& t, int64_t tk, int64_t ib) {
     const int top_k = params.top_k, H = params.H, I = params.I;
-    const int64_t ib = p % n_iblk;
-    const int64_t tk = p / n_iblk;
     const int k = static_cast<int>(tk % top_k);
     const int tok = static_cast<int>(tk / top_k);
     const int e = io_ids[static_cast<size_t>(tok) * top_k + k];
@@ -284,13 +384,179 @@ struct CpuMoeExecutor {
     }
   }
 
-  void run_task_body(const MoeTask& t) {
+  // Resets the group queues for a task of `nt` tokens; runs in submit, before the workers wake.
+  void plan_groups(int nt) {
+    for (int g = 0; g < num_groups; ++g) {
+      gq[g].p1_next.store(0, std::memory_order_relaxed);
+      gq[g].p2_next.store(0, std::memory_order_relaxed);
+      gq[g].p1_total = static_cast<int64_t>(nt) * params.top_k * (k_split ? n_iblk : gq[g].nib);
+      gq[g].p2_total = static_cast<int64_t>(nt) * (k_split ? n_hblk : gq[g].nhb);
+    }
+    fin1_next.store(0, std::memory_order_relaxed);
+    fin2_next.store(0, std::memory_order_relaxed);
+  }
+
+  // K-split pass 1, partial: group g's slice of K for block ib of route r, into kpart1[g].
+  void do_pass1_k(const MoeTask& t, int g, int64_t r, int64_t ib) {
+    const int top_k = params.top_k, H = params.H;
+    const int e = io_ids[r];
+    if (e < 0 || e >= num_experts) return;
+    const int i0 = static_cast<int>(ib) * kRowBlock, i1 = std::min(params.I, i0 + kRowBlock);
+    const size_t routes = static_cast<size_t>(params.max_tokens) * top_k;
+    float* out = kpart1.data() + (g * routes + r) * 2 * params.I + 2 * i0;
+    fmt->gate_up_partial(static_cast<int>(t.layer), e, i0, i1, io_x + (size_t)(r / top_k) * H, g, num_groups, out);
+  }
+
+  // K-split pass 1, finish: add the groups' dots, then bias and activation into the intermediate row.
+  void do_pass1_fin(const MoeTask& t, int64_t r, int64_t ib) {
+    const int top_k = params.top_k, I = params.I;
+    const int e = io_ids[r];
+    if (e < 0 || e >= num_experts) return;
+    const int i0 = static_cast<int>(ib) * kRowBlock, i1 = std::min(I, i0 + kRowBlock);
+    const size_t routes = static_cast<size_t>(params.max_tokens) * top_k;
+    float sum[2 * kRowBlock];
+    for (int c = 0; c < 2 * (i1 - i0); ++c) {
+      float a = 0.0f;
+      for (int g = 0; g < num_groups; ++g) a += kpart1[(g * routes + r) * 2 * I + 2 * i0 + c];
+      sum[c] = a;
+    }
+    fmt->gate_up_finish(static_cast<int>(t.layer), e, i0, i1, sum, g_scratch.data() + r * I);
+  }
+
+  void token_routes(int tok, DownRoute* routes, float* w_out, int& n) const {
+    const int top_k = params.top_k, I = params.I;
+    n = 0;
+    for (int k = 0; k < top_k; ++k) {
+      const int e = io_ids[static_cast<size_t>(tok) * top_k + k];
+      if (e < 0 || e >= num_experts) continue;
+      const size_t r = (size_t)tok * top_k + k;
+      routes[n] = {e, static_cast<int64_t>(r), g_scratch.data() + r * I};
+      w_out[n] = apply_on_input ? 1.0f : io_w[r];
+      ++n;
+    }
+  }
+
+  // K-split pass 2, partial: group g's slice of the intermediate rows for block hb of token tok, per route, into kpart2[g].
+  void do_pass2_k(const MoeTask& t, int g, int tok, int64_t hb) {
+    DownRoute routes[kMaxTopK];
+    float w_out[kMaxTopK], part[kMaxTopK * kRowBlock];
+    int n;
+    token_routes(tok, routes, w_out, n);
+    if (n == 0) return;
+    const int H = params.H, h0 = static_cast<int>(hb) * kRowBlock, h1 = std::min(H, h0 + kRowBlock);
+    fmt->down_partial(static_cast<int>(t.layer), h0, h1, routes, n, g, num_groups, part);
+    const size_t nroutes = static_cast<size_t>(params.max_tokens) * params.top_k;
+    for (int j = 0; j < n; ++j)
+      std::memcpy(kpart2.data() + (g * nroutes + routes[j].r) * H + h0, part + j * kRowBlock, sizeof(float) * (h1 - h0));
+  }
+
+  // K-split pass 2, finish: add the groups' outputs per route, then the same router-weighted sum as do_pass2.
+  void do_pass2_fin(const MoeTask& t, int tok, int64_t hb) {
+    DownRoute routes[kMaxTopK];
+    float w_out[kMaxTopK], part[kMaxTopK * kRowBlock];
+    int n;
+    token_routes(tok, routes, w_out, n);
+    const int H = params.H, h0 = static_cast<int>(hb) * kRowBlock, h1 = std::min(H, h0 + kRowBlock);
+    const size_t nroutes = static_cast<size_t>(params.max_tokens) * params.top_k;
+    for (int j = 0; j < n; ++j)
+      for (int c = 0; c < h1 - h0; ++c) {
+        float a = 0.0f;
+        for (int g = 0; g < num_groups; ++g) a += kpart2[(g * nroutes + routes[j].r) * H + h0 + c];
+        part[j * kRowBlock + c] = a;
+      }
+    if (n > 0) fmt->down_finish(static_cast<int>(t.layer), h0, h1, routes, n, part);
+    bf16_t* y_row = io_y + (size_t)tok * H;
+    for (int h = h0; h < h1; ++h) {
+      float acc = 0.0f;
+      for (int j = 0; j < n; ++j) {
+        const float v = part[j * kRowBlock + h - h0] * w_out[j];
+        acc += rounds_routes ? bf16_to_f32(f32_to_bf16(v)) : v;
+      }
+      y_row[h] = f32_to_bf16(acc);
+    }
+  }
+
+  void run_task_body_k_split(const MoeTask& t, int tid) {
+    int local_sense = 0;
+    const int own = thread_group[tid];
+    const int nt = static_cast<int>(t.num_tokens);
+    for (int i = 0; i < num_groups; ++i) {
+      const int g = (own + i) % num_groups;
+      GroupQueue& q = gq[g];
+      for (;;) {
+        const int64_t p = q.p1_next.fetch_add(1, std::memory_order_relaxed);
+        if (p >= q.p1_total) break;
+        do_pass1_k(t, g, p / n_iblk, p % n_iblk);
+      }
+    }
+    members[tid].arr1.store(now_ns(), std::memory_order_relaxed);
+    barrier(local_sense);
+    const int64_t fin1_total = static_cast<int64_t>(nt) * params.top_k * n_iblk;
+    for (;;) {
+      const int64_t p = fin1_next.fetch_add(1, std::memory_order_relaxed);
+      if (p >= fin1_total) break;
+      do_pass1_fin(t, p / n_iblk, p % n_iblk);
+    }
+    barrier(local_sense);
+    for (int i = 0; i < num_groups; ++i) {
+      const int g = (own + i) % num_groups;
+      GroupQueue& q = gq[g];
+      for (;;) {
+        const int64_t p = q.p2_next.fetch_add(1, std::memory_order_relaxed);
+        if (p >= q.p2_total) break;
+        do_pass2_k(t, g, static_cast<int>(p / n_hblk), p % n_hblk);
+      }
+    }
+    barrier(local_sense);
+    const int64_t fin2_total = static_cast<int64_t>(nt) * n_hblk;
+    for (;;) {
+      const int64_t p = fin2_next.fetch_add(1, std::memory_order_relaxed);
+      if (p >= fin2_total) break;
+      do_pass2_fin(t, static_cast<int>(p / n_hblk), p % n_hblk);
+    }
+  }
+
+  // The own group's slice first, then the others' (starting with the next one).
+  void run_task_body_grouped(const MoeTask& t, int tid) {
+    int local_sense = 0;
+    const int own = thread_group[tid];
+    for (int i = 0; i < num_groups; ++i) {
+      GroupQueue& q = gq[(own + i) % num_groups];
+      for (;;) {
+        const int64_t p = q.p1_next.fetch_add(1, std::memory_order_relaxed);
+        if (p >= q.p1_total) break;
+        do_pass1_item(t, p / q.nib, q.ib0 + p % q.nib);
+      }
+    }
+    members[tid].arr1.store(now_ns(), std::memory_order_relaxed);
+    barrier(local_sense);
+    if (preps_inter) {
+      for (;;) {
+        int64_t r = prt_next.fetch_add(1, std::memory_order_relaxed);
+        if (r >= prt_total) break;
+        fmt->prep_inter(r, g_scratch.data() + (size_t)r * params.I);
+      }
+      barrier(local_sense);
+    }
+    for (int i = 0; i < num_groups; ++i) {
+      GroupQueue& q = gq[(own + i) % num_groups];
+      for (;;) {
+        const int64_t p = q.p2_next.fetch_add(1, std::memory_order_relaxed);
+        if (p >= q.p2_total) break;
+        do_pass2(t, (p / q.nhb) * n_hblk + q.hb0 + p % q.nhb);
+      }
+    }
+  }
+
+  void run_task_body(const MoeTask& t, int tid) {
+    if (num_groups > 1) return k_split ? run_task_body_k_split(t, tid) : run_task_body_grouped(t, tid);
     int local_sense = 0;
     for (;;) {
       int64_t p = p1_next.fetch_add(1, std::memory_order_relaxed);
       if (p >= p1_total) break;
       do_pass1(t, p);
     }
+    members[tid].arr1.store(now_ns(), std::memory_order_relaxed);
     barrier(local_sense);
     // Prepare the intermediate rows (per token,route) for the down GEMV, see prep_inter.
     // Needs all of pass1 done (a full row spans every iblk).
@@ -312,32 +578,77 @@ struct CpuMoeExecutor {
   // Tasks arrive once per MoE layer, sub-ms apart. Spinning skips a futex wakeup per worker per layer; parking after kSpinWindow keeps an idle server off the CPU.
   void worker_loop(int tid) {
     pin_self(tid);
+    Member& me = members[tid];
     uint64_t my_gen = 0;
     using wclk = std::chrono::steady_clock;
     auto last_active = wclk::now();
     for (;;) {
+      if (!me.active.load(std::memory_order_acquire)) {
+        // Evicted: sleep until a probation ends. Not counted in task_threads, so no task waits for us.
+        std::unique_lock<std::mutex> lk(inactive_mtx);
+        while (!stop.load() && !me.active.load(std::memory_order_acquire)) {
+          if (inactive_cv.wait_for(lk, std::chrono::seconds(1)) == std::cv_status::timeout && tid == 0 && leader_gone()) _exit(1);
+        }
+        if (stop.load()) return;
+        my_gen = me.join_gen;
+        last_active = wclk::now();
+        continue;
+      }
+      const bool poller = tid == 0 && inline_coord.load(std::memory_order_acquire);
       uint64_t gen = submitted.load(std::memory_order_acquire);
-      if (gen == my_gen && spin_wait.load(std::memory_order_relaxed)) {
+      if (gen == my_gen && (poller || spin_wait.load(std::memory_order_relaxed))) {
         unsigned polls = 0;
         while (gen == my_gen) {
           cpu_relax();
           if (stop.load(std::memory_order_relaxed)) return;
+          if (poller && poll_doorbell()) last_active = wclk::now();
           if ((++polls & 1023u) == 0 && wclk::now() - last_active > kSpinWindow) break;
           gen = submitted.load(std::memory_order_acquire);
         }
       }
       if (gen == my_gen) {
         std::unique_lock<std::mutex> lk(task_mtx);
-        task_cv.wait(lk, [&] { return stop.load() || cur_gen != my_gen; });
+        // Idle: a poller still looks at the doorbell, backing off from 100 us to 2 ms; the first layer after a long idle waits for that.
+        auto doze = std::chrono::microseconds(100);
+        while (!stop.load() && cur_gen == my_gen) {
+          // re-read: the inline coordinator may be switched on while worker 0 is already parked here
+          if (tid == 0 && inline_coord.load(std::memory_order_acquire)) {
+            lk.unlock();
+            const bool rang = poll_doorbell();
+            lk.lock();
+            if (rang) {
+              last_active = wclk::now();
+              doze = std::chrono::microseconds(100);
+              continue;
+            }
+            task_cv.wait_for(lk, doze);
+            doze = std::min(doze * 2, std::chrono::microseconds(2000));
+            if (doze == std::chrono::microseconds(2000) && tid == 0 && leader_gone()) _exit(1);
+          } else if (task_cv.wait_for(lk, std::chrono::seconds(1)) == std::cv_status::timeout && tid == 0 && leader_gone()) {
+            _exit(1);
+          }
+        }
         if (stop.load()) return;
         gen = cur_gen;
       }
-      // submit() writes cur_task before the release store to `submitted`.
       my_gen = gen;
-      run_task_body(cur_task);
+      // The eviction that precedes this generation happened before its release store, so it is visible here.
+      if (!me.active.load(std::memory_order_acquire)) continue;
+      // submit() writes cur_task before the release store to `submitted`.
+      if (const int stall = me.stall_us.load(std::memory_order_relaxed)) {
+        const int64_t until = now_ns() + static_cast<int64_t>(stall) * 1000;
+        while (now_ns() < until) cpu_relax();
+      }
+      run_task_body(cur_task, tid);
       last_active = wclk::now();
-      if (done_count.fetch_add(1) + 1 == num_threads) {
+      me.arr2.store(now_ns(), std::memory_order_relaxed);
+      if (done_count.fetch_add(1) + 1 == task_threads.load(std::memory_order_relaxed)) {
+        evaluate_stragglers();
         completed.store(my_gen, std::memory_order_release);
+        if (doorbell_task.exchange(false, std::memory_order_acq_rel)) {
+          gpu_sync->cpu_done();  // release: every worker's y stores are visible before the GPU sees done
+          flag_served.fetch_add(1, std::memory_order_relaxed);
+        }
         {
           std::lock_guard<std::mutex> lk(sync_mtx);
         }
@@ -346,17 +657,106 @@ struct CpuMoeExecutor {
     }
   }
 
+  // Inline coordinator, worker 0 only: take a rung doorbell and start its task. A step with no CPU route is answered here without waking the pool.
+  bool poll_doorbell() {
+    const uint64_t word = gpu_sync->cpu_poll();
+    if (word == 0) return false;
+    const MoeTask t = from_word(word);
+    if (has_routes(t)) {
+      doorbell_task.store(true, std::memory_order_release);
+      submit(t);
+    } else {
+      std::memset(io_y, 0, sizeof(bf16_t) * t.num_tokens * params.H);
+      gpu_sync->cpu_done();
+      flag_served.fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  }
+
+  void start_inline_coordinator() {
+    gpu_sync = std::make_unique<GpuSync>();
+    coord_pinned = false;
+    inline_coord.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(task_mtx);
+    }
+    task_cv.notify_all();  // worker 0 may be parked in a long wait
+  }
+
+  // Runs on the worker that finishes the task last, before the task is reported complete.
+  void evaluate_stragglers() {
+    const int64_t end = now_ns();
+    const bool cold = task_start_ns - last_end_ns > kColdGapNs;
+    last_end_ns = end;
+    const int active = task_threads.load(std::memory_order_relaxed);
+    if (!evict_enabled || cold || active < 3) return;
+    int n = 0;
+    for (int t = 0; t < num_threads; ++t) {
+      if (!members[t].active.load(std::memory_order_relaxed)) continue;
+      scratch1[n] = members[t].arr1.load(std::memory_order_relaxed);
+      scratch2[n] = members[t].arr2.load(std::memory_order_relaxed);
+      ++n;
+    }
+    auto median = [n](std::vector<int64_t>& v) {
+      std::nth_element(v.begin(), v.begin() + n / 2, v.begin() + n);
+      return v[n / 2];
+    };
+    const int64_t med1 = median(scratch1), med2 = median(scratch2);
+    int worst = -1;
+    int64_t worst_strikes = 0;
+    const int64_t forgive = (end - task_start_ns) >> kAllowanceShift;
+    for (int t = 0; t < num_threads; ++t) {
+      Member& m = members[t];
+      if (!m.active.load(std::memory_order_relaxed)) continue;
+      const int64_t late = std::max(m.arr1.load(std::memory_order_relaxed) - med1, m.arr2.load(std::memory_order_relaxed) - med2);
+      m.strikes = std::max<int64_t>(0, m.strikes + (late > kLateNs ? std::min<int64_t>(late - kLateNs, 10'000'000) : 0) - forgive);
+      if (m.strikes >= kEvictNs && m.strikes > worst_strikes && !(t == 0 && inline_coord.load(std::memory_order_relaxed))) {
+        worst = t;
+        worst_strikes = m.strikes;
+      }
+    }
+    if (worst < 0 || active <= std::max(2, num_threads / 2)) return;
+    Member& m = members[worst];
+    // evicted again soon after a retry: wait longer before the next one
+    m.probation_ms = (end - m.last_rejoin_ns < 10'000'000'000LL) ? std::min<int64_t>(m.probation_ms * 2, 64'000) : 2000;
+    m.rejoin_ns = end + m.probation_ms * 1'000'000LL;
+    m.strikes = 0;
+    m.active.store(false, std::memory_order_release);
+    demotions.fetch_add(1, std::memory_order_relaxed);
+  }
+
   void submit(MoeTask t) {
     const int num_tokens = static_cast<int>(t.num_tokens);
     p1_total = static_cast<int64_t>(num_tokens) * params.top_k * n_iblk;
     p2_total = static_cast<int64_t>(num_tokens) * n_hblk;
     prt_total = preps_inter ? static_cast<int64_t>(num_tokens) * params.top_k : 0;
+    if (num_groups > 1) plan_groups(num_tokens);
     p1_next.store(0, std::memory_order_relaxed);
     p2_next.store(0, std::memory_order_relaxed);
     prt_next.store(0, std::memory_order_relaxed);
     done_count.store(0, std::memory_order_relaxed);
     bar_count.store(0, std::memory_order_relaxed);
     bar_sense.store(0, std::memory_order_relaxed);
+    task_start_ns = now_ns();
+    int in_task = 0;
+    bool revived = false;
+    for (int w = 0; w < num_threads; ++w) {
+      Member& m = members[w];
+      if (!m.active.load(std::memory_order_relaxed) && task_start_ns >= m.rejoin_ns) {
+        m.join_gen = cur_gen;  // the generation before this task: it must take part in this one
+        m.last_rejoin_ns = task_start_ns;
+        m.active.store(true, std::memory_order_release);
+        revived = true;
+      }
+      in_task += m.active.load(std::memory_order_relaxed) ? 1 : 0;
+    }
+    task_threads.store(in_task, std::memory_order_relaxed);
+    if (revived) {
+      {
+        std::lock_guard<std::mutex> lk(inactive_mtx);
+      }
+      inactive_cv.notify_all();
+    }
     // Prepare the per-token input once, up front.
     // Single-threaded: tiny for decode, and done before the workers are woken below.
     for (int tok = 0; tok < num_tokens; ++tok) fmt->prep_input(tok, io_x + (size_t)tok * params.H);
@@ -448,6 +848,7 @@ struct CpuMoeExecutor {
     unsigned empty_polls = 0;  // unsigned: the hot-phase ++ must not overflow into UB
     int64_t sleep_us = 100;
     bool dozing = false;
+    unsigned doze_ticks = 0;
     while (!coord_stop.load(std::memory_order_relaxed)) {
       const uint64_t word = gpu_sync->cpu_poll();
       if (word != 0) {
@@ -483,6 +884,7 @@ struct CpuMoeExecutor {
       }
       std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
       sleep_us = std::min<int64_t>(sleep_us * 2, kSleepCapUs);
+      if (sleep_us == kSleepCapUs && (++doze_ticks & 511u) == 0 && leader_gone()) _exit(1);
     }
     // Teardown: complete any in-flight wait so a replay caught mid-shutdown does not stall
     // until the watchdog fires. Runs before the destructor's join() returns, while the doorbell is still alive.
@@ -512,14 +914,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<CpuMoeExecutor>(m, "CpuMoeExecutor")
       .def(py::init<int, int, int, int, int, int, int, int, int, std::string,
                     std::map<std::string, uint64_t>, std::map<std::string, int64_t>,
-                    double, double, std::vector<int>, uintptr_t, uintptr_t, uintptr_t, uintptr_t>(),
+                    double, double, std::vector<int>, uintptr_t, uintptr_t, uintptr_t, uintptr_t, std::vector<int>>(),
            py::arg("num_threads"), py::arg("num_layers"), py::arg("num_experts"),
            py::arg("top_k"), py::arg("hidden_size"), py::arg("inter_size"),
            py::arg("max_tokens"), py::arg("activation_id"),
            py::arg("apply_router_weight_on_input"), py::arg("weight_format"),
            py::arg("banks"), py::arg("options"), py::arg("swiglu_alpha"), py::arg("swiglu_limit"),
            py::arg("core_ids"), py::arg("x_ptr"), py::arg("ids_ptr"), py::arg("w_ptr"),
-           py::arg("y_ptr"))
+           py::arg("y_ptr"), py::arg("thread_groups") = std::vector<int>{})
+      .def("num_groups", [](const CpuMoeExecutor& e) { return e.num_groups; })
       .def("submit_with_cuda_stream", &CpuMoeExecutor::submit_with_cuda_stream,
            py::arg("stream"), py::arg("layer_id"), py::arg("num_tokens"),
            py::call_guard<py::gil_scoped_release>())
@@ -529,6 +932,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("flag_served", [](const CpuMoeExecutor& e) { return e.flag_served.load(); })
       .def("start_flag_coordinator", &CpuMoeExecutor::start_flag_coordinator, py::arg("pin_core"))
+      .def("start_inline_coordinator", &CpuMoeExecutor::start_inline_coordinator)
+      .def("inline_coordinator", [](const CpuMoeExecutor& e) { return e.inline_coord.load(); })
       .def("flag_signal", &CpuMoeExecutor::flag_signal, py::arg("stream"), py::arg("layer_id"),
            py::arg("num_tokens"))
       .def("flag_wait", &CpuMoeExecutor::flag_wait, py::arg("stream"))
@@ -543,7 +948,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("set_spin_wait",
            [](CpuMoeExecutor& e, bool v) { e.spin_wait.store(v, std::memory_order_relaxed); },
            py::arg("enabled"))
-      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
+      .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); })
+      .def("active_threads",
+           [](const CpuMoeExecutor& e) {
+             int n = 0;
+             for (int t = 0; t < e.num_threads; ++t) n += e.members[t].active.load() ? 1 : 0;
+             return n;
+           })
+      .def("demotions", [](const CpuMoeExecutor& e) { return e.demotions.load(); })
+      .def("set_evict", [](CpuMoeExecutor& e, bool v) { e.evict_enabled = v; }, py::arg("enabled"))
+      .def("set_stall", [](CpuMoeExecutor& e, int tid, int us) { e.members[tid].stall_us.store(us); },
+           py::arg("tid"), py::arg("us"));
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));
   m.def("host_func_capture_safe", &GpuSync::host_func_capture_safe);

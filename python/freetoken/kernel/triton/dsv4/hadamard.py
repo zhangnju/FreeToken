@@ -11,6 +11,10 @@ both faithful and fast.
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
+
+from freetoken.kernel.triton.dsv4.fp8_linear import _log2_ceil, _round_fp4
 
 _HCACHE: dict = {}
 
@@ -41,4 +45,37 @@ def hadamard_transform(x: torch.Tensor) -> torch.Tensor:
     return y.reshape(x.shape).to(x.dtype)
 
 
-__all__ = ["hadamard_transform"]
+@triton.jit
+def _hadamard_fp4_kernel(x_ptr, h_ptr, M, stride_xm, scale, BLOCK_M: tl.constexpr, D: tl.constexpr):
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    rmask = rows < M
+    cols = tl.arange(0, D)
+    xp = x_ptr + rows[:, None] * stride_xm + cols[None, :]
+    x = tl.load(xp, mask=rmask[:, None], other=0.0).to(tl.float32)
+    H = tl.load(h_ptr + cols[:, None] * D + cols[None, :])
+    y = (tl.dot(x, H, input_precision="ieee") * scale).to(x_ptr.dtype.element_ty).to(tl.float32)  # the transform's output is bf16
+    yb = tl.reshape(y, (BLOCK_M, D // 32, 32))
+    amax = tl.maximum(tl.max(tl.abs(yb), axis=2), 6.0 * (2.0 ** -126))
+    s = tl.exp2(_log2_ceil(amax * (1.0 / 6.0)).to(tl.float32))
+    q = _round_fp4(tl.clamp(yb / s[:, :, None], -6.0, 6.0))
+    out = tl.reshape(q * s[:, :, None], (BLOCK_M, D))
+    tl.store(xp, out.to(x_ptr.dtype.element_ty), mask=rmask[:, None])
+
+
+def hadamard_fp4_inplace(x: torch.Tensor) -> torch.Tensor:
+    """``fp4_act_quant_inplace(hadamard_transform(x), 32)`` in one launch (decode-sized row counts): ``x`` ``[..., D]`` bf16/fp16, contiguous rows,
+    overwritten with the FP4 round trip of its normalized Hadamard transform. Same math; the matmul sums in a different order than BLAS,
+    so a value on an fp4 rounding boundary can land one grid step over."""
+    D = x.shape[-1]
+    assert x.stride(-1) == 1 and D % 32 == 0 and (D & (D - 1)) == 0
+    x2 = x.reshape(-1, D)
+    assert x2.data_ptr() == x.data_ptr()  # a view, so the in-place store lands in x
+    M = x2.shape[0]
+    H = _hadamard_matrix(D, x.device)
+    BLOCK_M = 16
+    _hadamard_fp4_kernel[(triton.cdiv(M, BLOCK_M),)](x2, H, M, x2.stride(0), float(D ** -0.5), BLOCK_M=BLOCK_M, D=D, num_warps=4)
+    return x
+
+
+__all__ = ["hadamard_transform", "hadamard_fp4_inplace"]

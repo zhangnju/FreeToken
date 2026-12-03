@@ -45,7 +45,14 @@ BLOCK_H = 16
 # consumer-Blackwell (sm_120, e.g. RTX 5090) budget. (BLOCK_T=64 would need ~103KB.)
 BLOCK_T = 32
 MAX_SPLITS = 32
-MIN_TILES_PER_SPLIT = 4
+MIN_TILES_PER_SPLIT = 1
+# The decode split-K kernel has its own tile width / launch shape. Swept on gfx1201 (bs=1, TP4 head count): BLOCK_T=32 x 8 warps
+# (the prefill tile) takes ~250 us per call whatever the live count (the fp32 [BLOCK_T, D] gather tile plus the [BLOCK_H, D]
+# accumulator no longer fit the registers), BLOCK_T=16 x 8 warps x 1 stage ~39 us; one tile per split keeps every program short.
+# Configurations with fewer warps or the 32-wide tile fall back to the slow regime, so change these together with a re-sweep.
+DECODE_BLOCK_T = 16
+DECODE_WARPS = 8
+DECODE_STAGES = 1
 
 
 @triton.jit
@@ -275,7 +282,7 @@ def split_count(b: int, m: int, h: int, topk: int, device) -> int:
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     n_splits = min(
         MAX_SPLITS,
-        triton.cdiv(topk, MIN_TILES_PER_SPLIT * BLOCK_T),
+        triton.cdiv(topk, MIN_TILES_PER_SPLIT * DECODE_BLOCK_T),
         max(1, sm_count // (b * triton.cdiv(h, BLOCK_H))),
     )
     return n_splits if n_splits > 1 else 0
@@ -374,11 +381,11 @@ def _sparse_attn_paged_splitk(
         stride_nb, stride_nm,
         D=d,
         BLOCK_H=BLOCK_H,
-        BLOCK_T=BLOCK_T,
+        BLOCK_T=DECODE_BLOCK_T,
         HAS_COUNTS=has_counts,
         NUM_SPLITS=n_splits,
-        num_warps=8,
-        num_stages=2,
+        num_warps=DECODE_WARPS,
+        num_stages=DECODE_STAGES,
     )
     _sparse_attn_splitk_merge_kernel[(m, b, h)](
         mid_o, mid_lse, o, sink,

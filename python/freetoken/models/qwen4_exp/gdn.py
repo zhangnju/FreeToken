@@ -4,7 +4,9 @@ import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated
+from freetoken.distributed import get_tp_info
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearRowParallel
+from freetoken.utils import div_even
 from freetoken.layers.quantization import QuantConfig
 from freetoken.models.qwen3_5_moe.gdn_kernels import gdn_decode_fla, gdn_prefill_chunk_fla
 
@@ -42,6 +44,12 @@ class Qwen4ExpGatedDeltaNet(BaseOP):
         assert head_k_dim == head_v_dim, (
             f"GatedDeltaNet requires head_k_dim == head_v_dim, got {head_k_dim} != {head_v_dim}"
         )
+        # TP ranks own whole k heads and the v heads that read them; the projections are sliced to match
+        tp_size = get_tp_info().size
+        full_key_dim, full_value_dim = num_k_heads * head_k_dim, num_v_heads * head_v_dim
+        full_v_heads = num_v_heads
+        num_k_heads = div_even(num_k_heads, tp_size)
+        num_v_heads = div_even(num_v_heads, tp_size)
         self.num_k_heads = num_k_heads
         self.num_v_heads = num_v_heads
         self.head_k_dim = head_k_dim
@@ -56,19 +64,22 @@ class Qwen4ExpGatedDeltaNet(BaseOP):
         )
 
         self._in_proj_split = [self.conv_dim, self.value_dim, num_v_heads, num_v_heads]
+        # full-width segments: LinearColParallelMerged keeps 1/tp of each, in this order. Under TP q|k|v must split
+        # separately (each rank keeps its heads of each); unsharded the conv input stays one segment, as quant blocks expect.
+        qkv_full = [full_key_dim, full_key_dim, full_value_dim] if tp_size > 1 else [2 * full_key_dim + full_value_dim]
         if self._split_in_proj:
             self.in_proj_qkvz = LinearColParallelMerged(
-                hidden_size, [self.conv_dim, self.value_dim], has_bias=False,
+                hidden_size, qkv_full + [full_value_dim], has_bias=False,
                 quant_config=quant_config, prefix=f"{prefix}.in_proj_qkvz",
             )
             self.in_proj_ba = LinearColParallelMerged(
-                hidden_size, [num_v_heads, num_v_heads], has_bias=False,
+                hidden_size, [full_v_heads, full_v_heads], has_bias=False,
                 quant_config=quant_config, prefix=f"{prefix}.in_proj_ba",
             )
         else:
             # Fused input projection (one GEMM instead of four): qkv | z | b | a.
             self.in_proj = LinearColParallelMerged(
-                hidden_size, self._in_proj_split, has_bias=False,
+                hidden_size, qkv_full + [full_value_dim, full_v_heads, full_v_heads], has_bias=False,
                 quant_config=quant_config, prefix=f"{prefix}.in_proj",
             )
         self.conv1d = _DepthwiseConv1d(self.conv_dim, conv_kernel_size)
@@ -79,8 +90,8 @@ class Qwen4ExpGatedDeltaNet(BaseOP):
         self.dt_bias = torch.empty(num_v_heads, dtype=torch.float32)
         self.A_log = torch.empty(num_v_heads, dtype=torch.float32)
         self.norm = GatedRMSNorm(head_v_dim, eps=rms_norm_eps, activation=output_gate)
-        self.out_proj = LinearReplicated(
-            self.value_dim, hidden_size, has_bias=False,
+        self.out_proj = LinearRowParallel(
+            full_value_dim, hidden_size, has_bias=False,
             quant_config=quant_config, prefix=f"{prefix}.out_proj",
         )
 

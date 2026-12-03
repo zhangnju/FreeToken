@@ -1,7 +1,13 @@
-#include <freetoken/nccl227.h>
 #include <freetoken/tensor.h>
 #include <freetoken/utils.cuh>
 #include <freetoken/utils.h>
+
+#if FREETOKEN_USE_ROCM
+// RCCL >= 2.28 ships the same symmetric-window API as NCCL 2.27.
+#include <rccl/rccl.h>
+#else
+#include <freetoken/nccl227.h>
+#endif
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/array.h>
@@ -24,6 +30,10 @@ auto NCCL_CHECK(::ncclResult_t result) -> void {
   if (result != ::ncclSuccess) {
     host::RuntimeCheck(false, ::ncclGetErrorString(result));
   }
+}
+
+auto is_gpu(DLDevice d) -> bool {
+  return d.device_type == kDLCUDA || d.device_type == kDLROCM;
 }
 
 auto get_uid(const NCCLIDList &wrapper) -> ncclUniqueId {
@@ -92,8 +102,7 @@ public:
 
   auto all_reduce(tvm::ffi::TensorView t, std::string op) const -> void {
     using namespace host;
-    RuntimeCheck(t.device().device_type == kDLCUDA,
-                 "Tensor must be on CUDA device");
+    RuntimeCheck(is_gpu(t.device()), "Tensor must be on CUDA device");
     RuntimeCheck(t.is_contiguous(), "Tensor must be contiguous");
     const auto size_dim = static_cast<size_t>(t.shape().Product());
     const auto dtype = kNCCLDtypeMap.at(t.dtype());
@@ -102,7 +111,8 @@ public:
     const auto reduce_op = kNCCLReduceOPMap.at(op);
     const auto stream = LaunchKernel::resolve_device(t.device());
 
-    if (size_bytes <= m_max_bytes) { // use internal buffer
+    // RCCL's symmetric window is no faster than an in-place reduce, so the two copies are pure loss.
+    if (!FREETOKEN_USE_ROCM && size_bytes <= m_max_bytes) { // use internal buffer
       const auto buf_ptr = m_sym_mem.get();
       const auto need_memcpy = (buf_ptr != data_ptr);
       if (need_memcpy) {
@@ -136,11 +146,9 @@ public:
   auto all_gather(tvm::ffi::TensorView dst, tvm::ffi::TensorView src) const
       -> void {
     using namespace host;
-    RuntimeCheck(src.device().device_type == kDLCUDA,
-                 "Tensor must be on CUDA device");
+    RuntimeCheck(is_gpu(src.device()), "Tensor must be on CUDA device");
     RuntimeCheck(src.is_contiguous(), "Tensor must be contiguous");
-    RuntimeCheck(dst.device().device_type == kDLCUDA,
-                 "Tensor must be on CUDA device");
+    RuntimeCheck(is_gpu(dst.device()), "Tensor must be on CUDA device");
     RuntimeCheck(dst.is_contiguous(), "Tensor must be contiguous");
     RuntimeCheck(dst.size(0) == src.size(0) * m_world_size,
                  "Destination tensor has incorrect size");

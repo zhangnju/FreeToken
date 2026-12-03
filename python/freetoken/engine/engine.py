@@ -11,7 +11,8 @@ from typing import Any, Dict, Iterable, NamedTuple, Tuple
 import torch
 from freetoken.attention import AttnType, attention_backend_info, create_attention_backend
 from freetoken.core import Batch, Context, Req, set_global_ctx
-from freetoken.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from freetoken.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info, try_get_tp_info
+from freetoken.env import ENV
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
 from freetoken.layers import OffloadMoELayer, iter_moe_layers, set_rope_device
@@ -20,7 +21,7 @@ from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
 from freetoken.models import create_model, load_weight
 from freetoken.models.weight import ftw_lacks_vision
-from freetoken.moe import is_offload_moe_strategy
+from freetoken.moe import host_numa, is_offload_moe_strategy
 from freetoken.moe.expert_banks import attach_resident_banks, load_expert_banks
 from freetoken.moe.host_banks import PinFailed
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
@@ -386,6 +387,13 @@ class Engine:
         set_global_ctx(self.ctx)
 
         self.tp_cpu_group = self._init_communication(config)
+        if config.tp_info.size > 1:
+            from freetoken.moe.cpu_executor import physical_core_cpus
+
+            # every rank's torch pool would otherwise claim all cores; spinning OpenMP pools on shared
+            # cores stall the CPU-side weight packing for minutes
+            torch.set_num_threads(max(1, len(physical_core_cpus()) // config.tp_info.size))
+        self._warn_if_tp_spans_sockets(config)
         free_min, free_max = self._sync_get_memory()
         init_free_memory = free_max  # startup KV sizing keeps cross-rank MAX (unchanged)
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
@@ -416,6 +424,7 @@ class Engine:
         self._post_weights_free = post_weights_free
         self.moe_offload_cache = None
         self.cpu_moe_executor = None
+        self.adaptive_policy = None
         # Host-side auxiliary stores (qwen4_exp's pinned PLE table): after the weights so a
         # load failure is not masked, before the MoE offload cache so the bank residency
         # planning sees the pin quota the table already spent.
@@ -561,6 +570,49 @@ class Engine:
             tp_cpu_group = torch.distributed.new_group(backend="gloo")
             assert tp_cpu_group is not None
         return tp_cpu_group
+
+    def _rank_numa_nodes(self, config: EngineConfig) -> list[int] | None:
+        """This rank's NUMA nodes under heterogeneous TP, or None to keep the single-pool placement.
+
+        With ``--moe-host-numa auto`` and TP > 1 each rank's CPU pool and its slice of the expert banks move to the
+        NUMA nodes of its GPU's socket (its GPU's own node first), so a rank's CPU partial sums read local memory and
+        land on the GPU that reduces them. Opt in with FREETOKEN_HTP_RANK_NODES=1.
+        """
+        tp = config.tp_info
+        if tp.size == 1 or config.moe_host_numa.strip().lower() != "auto" or not ENV.HTP_RANK_NODES.value:
+            return None
+        from freetoken.gpu_topology import gpu_numa_node
+        from freetoken.moe import host_numa
+
+        gpu_nodes: list = [None] * tp.size
+        torch.distributed.all_gather_object(gpu_nodes, gpu_numa_node(), group=self.tp_cpu_group)
+        try:
+            allowed = sorted({n for n in host_numa.online_nodes() if host_numa.node_cpus(n) & os.sched_getaffinity(0)})
+        except AttributeError:
+            return None
+        share = _checkpoint_bytes(config.model_path) // tp.size
+        owned = host_numa.assign_rank_nodes(gpu_nodes, allowed, share)
+        # every rank must agree, or one rank would bind while another interleaves
+        votes: list = [None] * tp.size
+        torch.distributed.all_gather_object(votes, owned is not None, group=self.tp_cpu_group)
+        if not all(votes):
+            logger.info_rank0(f"heterogeneous TP placement unavailable (GPU NUMA nodes {gpu_nodes}); interleaving the banks")
+            return None
+        logger.info_rank0(
+            "heterogeneous TP: per-rank CPU pool + expert banks on NUMA nodes "
+            + ", ".join(f"rank {r} (GPU node {g}) -> {n}" for r, (g, n) in enumerate(zip(gpu_nodes, owned)))
+        )
+        return owned[tp.rank]
+
+    def _warn_if_tp_spans_sockets(self, config: EngineConfig) -> None:
+        if config.tp_info.size == 1:
+            return
+        from freetoken.gpu_topology import cross_socket_warning, gpu_socket
+
+        sockets: list = [None] * config.tp_info.size
+        torch.distributed.all_gather_object(sockets, gpu_socket(), group=self.tp_cpu_group)
+        if (message := cross_socket_warning(sockets)) is not None:
+            logger.warning_rank0(message)
 
     def _load_weights(self, config: EngineConfig) -> None:
         if config.active_encoders and not config.use_dummy_weight and ftw_lacks_vision(config.model_path):
@@ -723,6 +775,38 @@ class Engine:
                 else HostResidency.PINNED.value
                 for i in range(config.model_config.num_moe_layers)
             ]
+        decouple = ENV.HTP_DECOUPLE.value and config.tp_info.size > 1
+        if decouple and config.moe_hybrid_policy == "adaptive":
+            raise NotImplementedError(
+                "FREETOKEN_HTP_DECOUPLE needs every TP rank to split routes alike; the adaptive policy solves per rank. "
+                "Use --moe-hybrid-policy static"
+            )
+        from freetoken.moe import host_banks
+
+        host_banks.set_shared_banks(decouple)
+        rank_nodes = self._rank_numa_nodes(config)
+        if rank_nodes is not None:
+            host_numa.set_pool_nodes(rank_nodes)
+            host_numa.set_bank_nodes(rank_nodes)
+        else:
+            host_numa.set_bank_nodes(
+                host_numa.parse_spec(config.moe_host_numa, _checkpoint_bytes(config.model_path)),
+                strict=config.moe_host_numa.strip().lower() not in ("auto", "off"),
+            )
+        if config.moe_cpu_shard != "off":
+            from freetoken.moe.cpu_executor import numa_groups_of_pool
+
+            tp = try_get_tp_info()
+            nodes = numa_groups_of_pool(config.moe_cpu_threads, tp.rank if tp else 0, tp.size if tp else 1)
+            count = int(config.moe_cpu_shard.partition(":")[2] or len(nodes))
+            if len(nodes) > 1:
+                groups = host_numa.cluster_nodes(nodes, count)
+                host_numa.set_bank_nodes(nodes, strict=True, row_split=len(groups) > 1, groups=groups)
+                logger.info_rank0(f"expert banks split by rows over {len(groups)} CPU pool group(s) on NUMA nodes {groups}")
+            else:
+                logger.info_rank0("--moe-cpu-shard: the CPU pool sits on one NUMA node, nothing to split")
+        if host_numa.bank_nodes() and not host_numa.row_split():
+            logger.info_rank0(f"host expert banks interleaved over NUMA nodes {host_numa.bank_nodes()}")
         # read before the expert load, so a bad profile fails in seconds
         expert_counts = resolve_profile(
             config.moe_cache_split, config.model_path,
@@ -842,6 +926,8 @@ class Engine:
         cache.zero_inactive_route_slots = cache.decode_target == "hybrid" and not all(layer.skips_inactive_slots for layer in layers)
         if cache.decode_target in ("cpu", "hybrid"):
             self._init_cpu_moe_executor(config, cache, layers)
+        if cache.decode_target == "hybrid" and config.moe_hybrid_policy == "adaptive":
+            self._init_adaptive_policy(config, cache, layers)
         self.ctx.moe_offload_cache = cache
         self.moe_offload_cache = cache
         return cache
@@ -887,6 +973,63 @@ class Engine:
             "expert misses over PCIe (benched PCIe/CPU bandwidth ratio), the rest on the CPU"
         )
 
+    def _init_adaptive_policy(self, config: EngineConfig, cache, layers) -> None:
+        """Load (or profile, first start) the cost table and start the adaptive fetch-fraction controller.
+
+        Runs after the CPU executor is live and before graph capture, so the captured hybrid
+        kernels read the device policy table. Without a table the static fraction stays."""
+        from freetoken.moe.adaptive.controller import AdaptiveController
+        from freetoken.moe.adaptive.cost_model import CostTable
+        from freetoken.moe.offload_kernels import ADAPTIVE_MIN_FETCH
+        from freetoken.moe.adaptive.profiler import heldout_wape, profile_cost_table, profile_prefill
+        from freetoken.moe.bench_profile import cost_table_path
+
+        executor = self.cpu_moe_executor
+        max_bs = _decode_max_tokens(config)
+        prefill_tokens = _prefill_hybrid_tokens(config)
+        sizes = sorted({b for b in (1, 2, 4, 8, 16, 32) if b < max_bs} | {max_bs})
+        gpu_name, gpu_uuid = _profile_gpu(self.device.index)
+        sample = layers[0]
+        key = (
+            f"{cache.quant_format}-e{cache.num_experts}k{executor.top_k}h{executor.H}i{executor.I}"
+            f"-t{executor.num_threads}-tp{config.tp_info.size}-b{'_'.join(map(str, sizes))}-p{prefill_tokens}"
+            + ("-rmax" if config.tp_info.size > 1 and ENV.ADAPTIVE_SLOWEST_RANK.value else "")
+        )
+        path = cost_table_path(gpu_uuid, key)
+        table = CostTable.load(path)
+        start = cache.hybrid_fetch_fraction if cache.hybrid_fetch_fraction > 0 else 0.3
+        cache.enable_adaptive(max_bs, ring=4, q16=int(round(start * (1 << 16))), floor=ADAPTIVE_MIN_FETCH)
+        if table is None:
+            logger.info_rank0(f"adaptive MoE policy: profiling cost table for batch sizes {sizes} (first start, cached at {path})")
+            sync = (lambda: torch.distributed.barrier(group=self.tp_cpu_group)) if config.tp_info.size > 1 else None
+            # the profiler's own load threads would look like interference to the pool and get workers evicted mid-measurement
+            executor._ext.set_evict(False)
+            reduce_max = None
+            if config.tp_info.size > 1 and ENV.ADAPTIVE_SLOWEST_RANK.value:
+                reduce_max = lambda t: torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX, group=self.tp_cpu_group)
+            table = profile_cost_table(sample, cache, executor, sizes, log=logger.info_rank0, sync=sync, reduce_max=reduce_max)
+            if prefill_tokens and os.environ.get("FREETOKEN_PREFILL_DIAG"):
+                from freetoken.moe.adaptive.profiler import diagnose_prefill
+
+                for tokens in (64, 256):
+                    for skew in (0.0, 1.0):
+                        diagnose_prefill(sample, cache, executor, tokens, skew, logger.info_rank0)
+            if prefill_tokens:
+                table.prefill = profile_prefill(sample, cache, executor, log=logger.info_rank0, sync=sync)
+                logger.info_rank0(f"adaptive MoE policy: prefill chunks up to {table.prefill.crossover() or 0} tokens run as hybrid")
+            executor._ext.set_evict(os.environ.get("FREETOKEN_CPU_MOE_EVICT", "1") != "0")
+            table.save(path)
+            for bs in sizes:
+                wape = heldout_wape(sample, cache, executor, table, bs)
+                logger.info_rank0(f"adaptive MoE policy: held-out WAPE at batch size {bs}: " + ", ".join(f"{k} {v:.1%}" for k, v in wape.items()))
+        else:
+            logger.info_rank0(f"adaptive MoE policy: loaded cost table {path}")
+        self.adaptive_policy = AdaptiveController(
+            cache, table, interval=config.moe_policy_interval, window=config.moe_policy_window,
+            log=logger.info_rank0, max_prefill_hybrid_tokens=prefill_tokens,
+            tp_rank=config.tp_info.rank, tp_size=config.tp_info.size, tp_group=self.tp_cpu_group,
+        )
+
     def _init_cpu_moe_executor(self, config: EngineConfig, cache, layers) -> None:
         """Build the persistent CPU MoE executor (decode-time expert compute).
 
@@ -905,10 +1048,24 @@ class Engine:
             )
         # Decode batches never exceed max_running_req, but CUDA-graph padding can
         # round a batch up to the largest captured size; cover both.
-        max_tokens = max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
+        max_tokens = max(_decode_max_tokens(config), _prefill_hybrid_tokens(config))
         method = sample.quant_method
-        executor = CpuMoeExecutor(
-            cache,
+        tp = config.tp_info
+        decouple = ENV.HTP_DECOUPLE.value and tp.size > 1
+        source = cache
+        if decouple:
+            from freetoken.moe.htp_decouple import DecoupledExecutor, pin_process, split_cores, virtual_banks
+
+            split = [None] * tp.size  # the auto fetch cap comes from each GPU's own bench profile and may differ
+            torch.distributed.all_gather_object(split, (cache.hybrid_max_fetch, cache.hybrid_fetch_fraction), group=self.tp_cpu_group)
+            if len(set(split)) > 1:
+                raise RuntimeError(f"FREETOKEN_HTP_DECOUPLE: the TP ranks split routes differently {split}; pass --moe-hybrid-max-fetch")
+            source = virtual_banks(cache, tp.rank, tp.size, self.tp_cpu_group)
+            pool_cores, reserved = split_cores(tp.size)
+            pin_process(reserved)
+            torch.set_num_threads(1)
+        executor = None if source is None else CpuMoeExecutor(
+            source,
             top_k=sample.top_k,
             activation=sample.activation,
             apply_router_weight_on_input=sample.apply_router_weight_on_input,
@@ -920,7 +1077,14 @@ class Engine:
             # FIXME: the None branch serves GGUF q4_0 banks, which have no quant method yet; drop it once GGUF joins the quant path
             fmt=method.cpu_format if method is not None else None,
             act_block=method.cfg.act_block if method is not None else None,
+            whole_host=decouple,
+            pool_cores=pool_cores if decouple else None,
+            slices=tp.size if decouple else 1,
         )
+        if decouple:
+            if tp.rank == 0:
+                logger.info(f"decoupled HTP: rank 0 computes every rank's CPU routes ({tp.size} slices x {cache.num_experts} experts)")
+            executor = DecoupledExecutor(executor, hidden=sample.hidden_size)
         cache.set_cpu_executor(executor)
         self.cpu_moe_executor = executor
 
@@ -1142,8 +1306,12 @@ class Engine:
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        if self.adaptive_policy is not None:
+            self.adaptive_policy.before_forward(batch)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
             logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+        if self.adaptive_policy is not None:
+            self.adaptive_policy.after_forward(batch)
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
             # -> stale expert outputs) as a loud error instead of silent corruption.
@@ -1224,6 +1392,23 @@ class Engine:
         self.graph_runner.destroy_cuda_graphs()
         torch.distributed.destroy_process_group()
         destroy_distributed()
+
+
+def _decode_max_tokens(config: EngineConfig) -> int:
+    """The largest decode batch, CUDA-graph padding included."""
+    return max(config.max_running_req, config.cuda_graph_max_bs or 0, *(config.cuda_graph_bs or []), 1)
+
+
+def _prefill_hybrid_tokens(config: EngineConfig) -> int:
+    """Largest prefill chunk the adaptive policy may run as hybrid decode (0 = never); the CPU executor's IO is sized for it."""
+    return max(0, config.moe_prefill_hybrid_max_tokens) if config.moe_hybrid_policy == "adaptive" else 0
+
+
+def _checkpoint_bytes(path: str) -> int:
+    """Total size of a local checkpoint's weight files (0 for a hub id), an upper bound of the host banks."""
+    if not os.path.isdir(path):
+        return 0
+    return sum(e.stat().st_size for e in os.scandir(path) if e.name.endswith((".safetensors", ".ftw")))
 
 
 def _profile_gpu(index: "int | None" = None) -> Tuple[str | None, str | None]:
@@ -1543,6 +1728,12 @@ _DENSE_MOE_SETTINGS = {
     "moe_cpu_layers": None,
     "moe_cpu_threads": 0,
     "moe_hybrid_max_fetch": -1,
+    "moe_host_numa": "auto",
+    "moe_cpu_shard": "off",
+    "moe_hybrid_policy": "static",
+    "moe_policy_interval": 16,
+    "moe_policy_window": 8,
+    "moe_prefill_hybrid_max_tokens": 512,
     "moe_prefill_overlap": True,
     "moe_prefill_hit_d2d": False,
     "expert_load": "auto",

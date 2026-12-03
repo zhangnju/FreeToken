@@ -327,7 +327,11 @@ def load_expert_banks(
 
     if resident:
         assert method is not None and layer_sink is None and layer_residency is None
-    if model_path and is_ftw_checkpoint(model_path) and not dummy:
+    from freetoken.distributed import try_get_tp_info
+
+    tp = try_get_tp_info()
+    # FTW banks hold the full expert width; TP ranks pack their own slice on the slow path.
+    if model_path and is_ftw_checkpoint(model_path) and not dummy and (tp is None or tp.size == 1):
         if resident:
             banks = load_ftw_banks_to_device(model_path, num_layers=model_config.num_moe_layers, device=device, workers=workers, chunk=chunk)
         else:
@@ -374,6 +378,9 @@ def load_expert_banks(
             return _method_expert_banks(model_path, model_config, method, device, dummy, par, workers, chunk, layer_sink, resident)
         return _legacy_expert_banks(model_path, model_config, device, dtype, dummy, par, workers, chunk, decode_target, layer_sink)
 
+    import time
+
+    t0 = time.perf_counter()
     with requested_residency(layer_residency) as residency_plan:
         try:
             banks = _build(parallel)
@@ -382,6 +389,7 @@ def load_expert_banks(
                 raise
             logger.warning_rank0(f"parallel reader unavailable ({exc}); falling back to serial build")
             banks = _build(False)
+    logger.info(f"expert banks: built in {time.perf_counter() - t0:.1f}s")  # every rank: under TP the slowest one gates the load
     return _echo_residency(banks, layer_residency, residency_plan)
 
 

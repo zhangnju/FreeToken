@@ -74,13 +74,16 @@ class IndexerBackendMixin:
         return torch.where(picks >= live, -1, picks + offset)
 
     def indexer_select_decode(
-        self, scores: torch.Tensor, *, valid: torch.Tensor, topk: int, offset: int
+        self, scores: torch.Tensor, *, valid: torch.Tensor, topk: int, offset: int, raw: bool = False
     ) -> torch.Tensor:
         """Top-k over a decode step's staged scores. Columns past each row's live count already
         score ``-inf`` (the scoring kernel writes them), so they sort last -- which is what lets
         the attention layer bound the sparse kernel with a single per-row count."""
         n_stage = scores.shape[-1]
         picks = scores.topk(min(topk, n_stage), dim=-1)[1]
+        if raw:  # the caller masks picks past ``valid`` itself (decode_topk_build), saving the compare + select launches
+            assert offset == 0
+            return picks
         return torch.where(picks >= valid[:, None, None], -1, picks + offset)
 
 

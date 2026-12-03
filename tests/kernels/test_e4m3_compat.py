@@ -60,7 +60,10 @@ def test_rocm_host_and_compile_time_native_gates_match():
     output = torch.empty(1, dtype=torch.int32, device="cuda")
     gate_kernel[(1,)](output)
 
-    assert e4m3_native() is False
+    # RDNA4 (gfx1200/gfx1201) takes the native fp8e4nv path; earlier RDNA parts and FREETOKEN_E4M3_ROCM_NATIVE=0 stay emulated
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    want = arch in ("gfx1200", "gfx1201") and os.environ.get("FREETOKEN_E4M3_ROCM_NATIVE", "1").lower() not in ("0", "false", "no", "off")
+    assert e4m3_native() is want
     assert output.item() == int(e4m3_native())
 
 

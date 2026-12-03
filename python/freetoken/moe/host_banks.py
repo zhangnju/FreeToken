@@ -29,6 +29,7 @@ from enum import Enum
 
 import torch
 
+from freetoken.moe import host_numa
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
@@ -56,6 +57,20 @@ _DEFAULT_CHUNK = 8 << 20
 
 # Hold the mmaps for the process lifetime; the offload cache reads from these banks forever.
 _LIVE_BUFFERS: list[mmap.mmap] = []
+
+# Decoupled heterogeneous TP: mmap banks live in memfds so TP rank 0 can map every rank's slice (moe/htp_decouple.py).
+_SHARED = False
+_SHARED_FDS: dict[int, tuple[int, int]] = {}  # bank address -> (memfd, nbytes)
+
+
+def set_shared_banks(on: bool) -> None:
+    global _SHARED
+    _SHARED = bool(on)
+
+
+def shared_fd(tensor: torch.Tensor) -> tuple[int, int]:
+    """``(memfd, nbytes)`` of the shared bank ``tensor`` views from its start."""
+    return _SHARED_FDS[tensor.data_ptr()]
 
 def _env_born_pinned() -> bool | None:
     """``FREETOKEN_BANK_CUDA_ALLOC`` tri-state: unset -> ``None`` (default applies), else the parsed boolean."""
@@ -86,7 +101,7 @@ class HostBank:
     __slots__ = ("tensor", "addr", "nbytes", "_buf", "_pinned", "_locked")
 
     def __init__(self, shape: tuple[int, ...], dtype: torch.dtype,
-                 *, backing: str | None = None):
+                 *, backing: str | None = None, role: str | None = None):
         if backing is None:
             plan = _requested_residency
             # a plan with non-pinned labels vetoes born-pinned: cudaHostAlloc spends the pin quota the plan exists to save
@@ -108,10 +123,20 @@ class HostBank:
             self.addr = raw.data_ptr() + off
             assert self.addr % _BLK == 0
             self._pinned = True  # born pinned+mapped; pin() is a no-op
+        elif _SHARED:
+            fd = os.memfd_create(f"ft-bank-{role or 'x'}", os.MFD_CLOEXEC)
+            os.ftruncate(fd, asize)
+            self._buf = mmap.mmap(fd, asize, flags=mmap.MAP_SHARED)  # lazy like the anonymous map
+            _LIVE_BUFFERS.append(self._buf)
+            self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
+            _SHARED_FDS[self.addr] = (fd, self.nbytes)
+            host_numa.place(self.addr, asize, shape, role, dtype)
+            self._pinned = False
         else:
             self._buf = mmap.mmap(-1, asize)  # lazy: address space only, no resident pages yet
             _LIVE_BUFFERS.append(self._buf)
             self.addr = ctypes.addressof(ctypes.c_char.from_buffer(self._buf))
+            host_numa.place(self.addr, asize, shape, role, dtype)  # before the fill touches a page
             self._pinned = False
         self.tensor = torch.frombuffer(self._buf, dtype=dtype, count=self.nbytes // elsize).view(*shape)
         self._locked = False
@@ -201,7 +226,7 @@ def _os_lock(addr: int, nbytes: int) -> None:
 
 def alloc_banks(specs: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> dict[str, HostBank]:
     """Allocate (lazy, unpinned) host banks from ``{name: (shape, dtype)}``."""
-    return {name: HostBank(shape, dtype) for name, (shape, dtype) in specs.items()}
+    return {name: HostBank(shape, dtype, role=name) for name, (shape, dtype) in specs.items()}
 
 
 def alloc_layer_banks(
@@ -211,7 +236,7 @@ def alloc_layer_banks(
     -> one independently allocated (page-aligned, independently pin/lock-able)
     ``HostBank`` per layer per name."""
     return {
-        name: [HostBank(shape, dtype) for _ in range(num_layers)]
+        name: [HostBank(shape, dtype, role=name) for _ in range(num_layers)]
         for name, (shape, dtype) in specs.items()
     }
 

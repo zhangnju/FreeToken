@@ -206,6 +206,55 @@ class Mxfp4Format final : public MoeFormat {
     }
   }
 
+  bool splits_k() const override { return true; }
+
+  void gate_up_partial(int layer, int e, int i0, int i1, const bf16_t* x, int g, int groups, float* out) const override {
+    const int H = p.H, N2 = 2 * p.I, Hh = H / 2;
+    int k0, k1;
+    k_slice(Hh, g, groups, k0, k1);
+    const uint8_t* blk_e = static_cast<const uint8_t*>(tbl_at(gate_up_, layer)) + (size_t)e * Hh * N2;
+    const uint8_t* scl_e = static_cast<const uint8_t*>(tbl_at(gu_scale_, layer)) + (size_t)e * (size_t)(H / 32) * N2;
+    const int col0 = 2 * i0;
+    gemv_(out, blk_e + (size_t)k0 * N2 + col0, scl_e + (size_t)(k0 / 16) * N2 + col0, x + 2 * k0, k1 - k0, N2, 2 * (i1 - i0),
+          e2m1_lut_, e8m0_lut_);
+  }
+
+  void gate_up_finish(int layer, int e, int i0, int i1, const float* sum, bf16_t* g) const override {
+    const bf16_t* bias_e = static_cast<const bf16_t*>(tbl_at(gu_bias_, layer)) + (size_t)e * 2 * p.I + 2 * i0;
+    const float lim = p.swiglu_limit, alpha = p.swiglu_alpha;
+    for (int j = 0; j < i1 - i0; ++j) {
+      float gate = sum[2 * j] + bf16_to_f32(bias_e[2 * j]);
+      float up = sum[2 * j + 1] + bf16_to_f32(bias_e[2 * j + 1]);
+      if (gate > lim) gate = lim;
+      if (up > lim) up = lim;
+      else if (up < -lim) up = -lim;
+      const float glu = gate / (1.0f + std::exp(-gate * alpha));
+      g[i0 + j] = f32_to_bf16(glu * (up + 1.0f));
+    }
+  }
+
+  void down_partial(int layer, int h0, int h1, const DownRoute* routes, int n, int g, int groups, float* out) const override {
+    const int H = p.H, Ih = p.I / 2;
+    int k0, k1;
+    k_slice(Ih, g, groups, k0, k1);
+    const uint8_t* dn_packed_l = static_cast<const uint8_t*>(tbl_at(down_, layer));
+    const uint8_t* dn_scale_l = static_cast<const uint8_t*>(tbl_at(dn_scale_, layer));
+    for (int j = 0; j < n; ++j) {
+      const size_t e = (size_t)routes[j].e;
+      gemv_(out + j * kRowBlock, dn_packed_l + e * Ih * H + (size_t)k0 * H + h0,
+            dn_scale_l + e * (size_t)(p.I / 32) * H + (size_t)(k0 / 16) * H + h0, routes[j].g + 2 * k0, k1 - k0, H, h1 - h0,
+            e2m1_lut_, e8m0_lut_);
+    }
+  }
+
+  void down_finish(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
+    const bf16_t* dn_bias_l = static_cast<const bf16_t*>(tbl_at(dn_bias_, layer));
+    for (int j = 0; j < n; ++j) {
+      const bf16_t* bias_e = dn_bias_l + (size_t)routes[j].e * p.H + h0;
+      for (int c = 0; c < h1 - h0; ++c) out[j * kRowBlock + c] += bf16_to_f32(bias_e[c]);
+    }
+  }
+
   // The transposed layout already streams a whole column block per call, so the routes go one after another.
   void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const override {
     const int H = p.H, I = p.I;

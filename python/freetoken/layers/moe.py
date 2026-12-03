@@ -135,14 +135,17 @@ class MoELayer(BaseOP):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        reduce: bool = True,
     ):
+        """``reduce=False`` returns this rank's partial sum; the caller owes the all_reduce."""
         topk_weights, topk_ids = fused_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,
             topk=self.top_k,
             renormalize=self.renormalize,
         )
-        return self._maybe_all_reduce(self._resident_gemm(hidden_states, topk_weights, topk_ids))
+        out = self._resident_gemm(hidden_states, topk_weights, topk_ids)
+        return self._maybe_all_reduce(out) if reduce else out
 
 
 class OffloadMoELayer(MoELayer):
@@ -197,22 +200,26 @@ class OffloadMoELayer(MoELayer):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor | None = None,
+        reduce: bool = True,
     ):
+        """``reduce=False`` returns this rank's partial sum; the caller owes the all_reduce."""
         ctx = get_global_ctx()
         if ctx.batch.is_prefill:
             final_hidden_states = self.prefill_forward(hidden_states, router_logits)
         else:
             final_hidden_states = self.decode_forward(hidden_states, router_logits)
-        return self._maybe_all_reduce(final_hidden_states)
+        return self._maybe_all_reduce(final_hidden_states) if reduce else final_hidden_states
 
     def routed_forward(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        reduce: bool = True,
     ) -> torch.Tensor:
         """Expert compute for an externally computed routing decision (``TopK``).
 
+        ``reduce=False`` returns this rank's partial sum; the caller owes the all_reduce.
         The entry point for models whose router does not fit ``fused_topk`` (sigmoid
         scores, selection bias, group-limited top-k, ...); identical to ``forward``
         past the router. ``topk_ids`` must be safe to mutate in place (decode
@@ -226,7 +233,7 @@ class OffloadMoELayer(MoELayer):
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
         else:
             out = self._decode_routed(hidden_states, topk_weights, topk_ids)
-        return self._maybe_all_reduce(out)
+        return self._maybe_all_reduce(out) if reduce else out
 
     def decode_forward(
         self,
@@ -306,6 +313,17 @@ class OffloadMoELayer(MoELayer):
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
+        policy_row = get_global_ctx().batch.padded_size if cache.adaptive is not None else 0
+        return self._hybrid_routed(cache, hidden_states, topk_weights, topk_ids, policy_row)
+
+    def _hybrid_routed(
+        self,
+        cache: OffloadMoeCache,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        policy_row: int,
+    ) -> torch.Tensor:
         """Hybrid decode: GPU computes cache hits + <=K freshly-fetched experts, the CPU
         computes the overflow misses, overlapped, then the partials merge.
 
@@ -316,6 +334,9 @@ class OffloadMoELayer(MoELayer):
         weight 0 (a kernel with ``supports_inactive_slots`` skips them without a read; any other reads
         slot 0, whose storage is a payload or the bank's zero fill) and the CPU ids are -1 for
         GPU-assigned routes (the C++ kernel skips id<0).
+
+        ``policy_row`` picks the adaptive fetch fraction: the padded batch size when decoding, 0 for
+        a prefill chunk (the controller stores that chunk's fraction in row 0).
         """
         executor = cache.cpu_executor
         assert executor is not None, "CPU MoE executor was not initialized"
@@ -323,7 +344,9 @@ class OffloadMoELayer(MoELayer):
         # complete payload or the bank's zero fill (never uninitialized storage), times weight 0
         # with several quants this holds only because the cache zeroes staged slot 0 rows (zero_inactive_route_slots)
         clamp = not self.skips_inactive_slots
-        gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+        gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(
+            self.layer_id, topk_ids, topk_weights, clamp=clamp, policy_row=policy_row
+        )
         pending = executor.decode_submit(self.layer_id, hidden_states, topk_weights, cpu_ids)
 
         # Measurement knob: FREETOKEN_HYBRID_OVERLAP=0 syncs the CPU pool *before* the
@@ -359,6 +382,9 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        if cache.prefill_hybrid_q16 is not None and not cache.is_cpu_layer(self.layer_id):
+            # a short chunk: running the misses on the CPU beats copying the whole layer (see moe/adaptive)
+            return self._hybrid_routed(cache, hidden_states, topk_weights, topk_ids, 0)
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache)
             out = self._expert_gemm(

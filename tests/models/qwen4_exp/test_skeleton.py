@@ -410,6 +410,41 @@ def test_shared_expert_gate_fusion_matches_eager():
 
 
 @requires_cuda
+@pytest.mark.parametrize("block", ["qwen3_5", "qwen4_exp"])
+def test_moe_block_reduces_once_under_tp(block):
+    """Under TP the shared expert's down_proj and the routed experts skip their own all_reduce and the block sums
+    routed + gate * shared once. With an identity "all_reduce" posing as TP=2 the output must match TP=1 bit for bit
+    and exactly one collective must be issued per forward."""
+    from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE
+    from freetoken.models.qwen4_exp.moe import Qwen4ExpMoE
+    from freetoken.utils.torch_utils import torch_dtype
+
+    config = _config()
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    with torch.device(device), torch_dtype(dtype):
+        moe = Qwen4ExpMoE(config, 0)
+    _fill(moe, torch.Generator(device=device).manual_seed(22), scale=0.2)
+    _fresh_ctx(_batch=SimpleNamespace(is_prefill=True))
+    fwd = moe.forward if block == "qwen4_exp" else (lambda t: Qwen3_5MoE.forward(moe, t))
+    x = torch.randn(5, config.hidden_size, device=device, dtype=dtype) * 0.5
+    want = fwd(x.clone())
+
+    calls = []
+
+    class _Comm:
+        def all_reduce(self, t):
+            calls.append(tuple(t.shape))
+            return t
+
+    moe._comm, moe._tp_size = _Comm(), 2
+    moe.experts._comm, moe.experts.tp_size = _Comm(), 2
+    moe.shared_expert.down_proj._comm, moe.shared_expert.down_proj._tp_size = _Comm(), 2
+    got = fwd(x.clone())
+    assert calls == [tuple(x.shape)]
+    assert torch.equal(got, want)
+
+
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("num_tokens,hidden", [(1, 2560), (7, 640)])
 def test_shared_gate_kernels_match_torch(num_tokens, hidden, dtype):

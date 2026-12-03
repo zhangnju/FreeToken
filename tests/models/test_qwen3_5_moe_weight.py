@@ -594,3 +594,72 @@ def test_a_checkpoint_disagreeing_with_its_quant_config_is_rejected(tmp_path, qu
     (tmp_path / "config.json").write_text(json.dumps(_config_json(True, quantization_config)))
     with pytest.raises(ValueError, match=match):
         _load(str(tmp_path))
+
+
+def _sharder(rank, world, kv_heads=KVH):
+    from types import SimpleNamespace
+
+    from freetoken.models.qwen3_5_moe.tp_shard import DenseSharder
+
+    text = SimpleNamespace(num_key_value_heads=kv_heads, head_dim=AHD, linear_num_key_heads=KH,
+                           linear_key_head_dim=HD, linear_num_value_heads=VH, linear_value_head_dim=HD)
+    return DenseSharder.from_hf(SimpleNamespace(text_config=text), rank, world)
+
+
+@pytest.mark.parametrize("world", [2])
+def test_tp_sharder_slices_each_gdn_segment(world):
+    key, value = KH * HD, VH * HD
+    qkv = torch.arange(2 * key + value, dtype=torch.float32).unsqueeze(1).expand(-1, 3).contiguous()
+    parts = [_sharder(r, world)("model.layers.0.linear_attn.in_proj_qkv.weight", qkv) for r in range(world)]
+    for r, part in enumerate(parts):
+        k, v = key // world, value // world
+        expect = torch.cat([qkv[r * k:(r + 1) * k], qkv[key + r * k:key + (r + 1) * k], qkv[2 * key + r * v:2 * key + (r + 1) * v]])
+        assert torch.equal(part, expect)
+    # block scales of a quantized qkv keep their row ratio to the weight
+    scale = torch.arange((2 * key + value) // 64, dtype=torch.float32).unsqueeze(1)
+    assert _sharder(1, 2)("model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv", scale).shape[0] == scale.shape[0] // 2
+    ba = torch.arange(2 * VH, dtype=torch.float32).unsqueeze(1)
+    assert _sharder(1, 2)("model.layers.0.linear_attn.in_proj_ba.weight", ba).flatten().tolist() == [2.0, 3.0, 6.0, 7.0]
+    out = torch.arange(value, dtype=torch.float32).expand(H, -1)
+    assert torch.equal(_sharder(1, 2)("model.layers.0.linear_attn.out_proj.weight", out), out[:, value // 2:])
+
+
+def test_tp_sharder_replicates_kv_heads_beyond_the_kv_count():
+    k = torch.arange(KVH * AHD, dtype=torch.float32).unsqueeze(1)
+    heads = [_sharder(r, 4)("model.layers.3.self_attn.k_proj.weight", k)[0, 0].item() for r in range(4)]
+    assert heads == [0.0, 0.0, AHD, AHD]  # ranks 0-1 read kv head 0, ranks 2-3 kv head 1
+    q = torch.arange(2 * QH * AHD, dtype=torch.float32).unsqueeze(1)
+    assert _sharder(3, 4)("model.layers.3.self_attn.q_proj.weight", q).shape[0] == 2 * QH * AHD // 4
+
+
+def test_tp_sharder_leaves_replicated_tensors_and_refuses_the_vision_tower():
+    w = torch.ones(8, 8)
+    for name in ("model.layers.0.mlp.gate.weight", "model.layers.0.mlp.shared_expert_gate.weight",
+                 "model.layers.3.self_attn.indexer.index_qk_proj.weight", "model.layers.3.self_attn.q_norm.weight"):
+        assert _sharder(1, 2)(name, w) is w
+    lm_scale = torch.arange(V, dtype=torch.float32).unsqueeze(1)
+    assert _sharder(1, 2)("lm_head.weight_scale", lm_scale)[0, 0].item() == V // 2
+    with pytest.raises(NotImplementedError, match="text-model-only"):
+        _sharder(0, 2)("visual.blocks.0.attn.qkv.weight", w)
+
+
+@pytest.mark.parametrize("tp,rank", [(2, 1), (4, 0), (4, 3)])
+def test_tp_rank_reads_only_its_gate_up_rows(checkpoint, tp, rank):
+    """A TP rank's partial read returns exactly its rows of gate / up and the whole down, as a full read sliced would."""
+    name, folder, raw = checkpoint
+    if not name.startswith("modelopt_mixed"):
+        pytest.skip("NVFP4 expert layouts only")
+    _install(folder)
+    config = parse_config(cached_load_hf_config(folder))
+    spec = nvfp4_expert_spec(folder, config)
+    full = {(p[0], p[1]): p[3] for p in iter_nvfp4_expert_pieces(folder, config, spec, parallel=True, tp_rank=0, tp_size=1)}
+    part = {(p[0], p[1]): p[3] for p in iter_nvfp4_expert_pieces(folder, config, spec, parallel=True, tp_rank=rank, tp_size=tp)}
+    assert part.keys() == full.keys()
+    w = MI // tp
+    for key, piece in part.items():
+        for role, t in piece.items():
+            ref = full[key][role]
+            if role.startswith(("gate", "up")) and not role.endswith("_global"):
+                assert _same(t, ref[:, rank * w:(rank + 1) * w]), (key, role)
+            else:
+                assert _same(t, ref), (key, role)

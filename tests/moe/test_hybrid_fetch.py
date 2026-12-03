@@ -59,3 +59,64 @@ def test_profile_lookup_prefers_the_gpu_uuid_file(tmp_path, monkeypatch):
     # this card's own file wins over the legacy one
     write(default_profile_path(uuid), "FAKE GPU", "offload")
     assert load_backend_recommendation("bf16", gpu_name="FAKE GPU", gpu_uuid=uuid) == "offload"
+
+
+def test_host_numa_spec_and_node_choice(monkeypatch):
+    from freetoken.moe import host_numa
+
+    monkeypatch.setattr(host_numa, "online_nodes", lambda: [0, 1, 2, 3])
+    monkeypatch.setattr(host_numa, "node_cpus", lambda n: {n})
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 1, 2, 3})
+    free = {0: 40 << 30, 1: 30 << 30, 2: 2 << 30, 3: 50 << 30}
+    monkeypatch.setattr(host_numa, "node_free_bytes", free.__getitem__)
+
+    assert host_numa.parse_spec("off", 0) is None
+    assert host_numa.parse_spec("1,3", 0) == [1, 3]
+    assert host_numa.parse_spec("2", 0) is None  # one node is no interleave
+    with pytest.raises(ValueError, match="not online"):
+        host_numa.parse_spec("1,9", 0)
+    # node 2 cannot hold its share of 20 GiB and is left out; the rest can
+    assert host_numa.choose_nodes(20 << 30) == [0, 1, 3]
+    assert host_numa.parse_spec("auto", 20 << 30) == [0, 1, 3]
+    assert host_numa.parse_spec("auto", 200 << 30) is None
+
+
+def test_host_numa_defaults_to_auto_and_single_node_is_a_noop(monkeypatch):
+    from freetoken.engine.config import EngineConfig
+    from freetoken.moe import host_numa
+
+    assert EngineConfig.moe_host_numa == "auto"
+    assert EngineConfig.moe_cpu_shard == "off"
+    monkeypatch.setattr(host_numa, "online_nodes", lambda: [0])
+    monkeypatch.setattr(host_numa, "node_cpus", lambda n: {0})
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0})
+    monkeypatch.setattr(host_numa, "node_free_bytes", lambda n: 1 << 40)
+    assert host_numa.parse_spec("auto", 1 << 30) is None
+
+
+def test_host_numa_auto_falls_back_when_mbind_fails(monkeypatch):
+    import ctypes
+
+    from freetoken.moe import host_numa
+
+    class _Libc:
+        def syscall(self, *args):
+            return -1
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **k: _Libc())
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 1)
+    host_numa.set_bank_nodes([0, 1])
+    host_numa.interleave(4096, 4096)  # auto: warn and drop the interleave
+    assert host_numa.bank_nodes() is None
+    host_numa.set_bank_nodes([0, 1], strict=True)
+    with pytest.raises(OSError):
+        host_numa.interleave(4096, 4096)
+    host_numa.set_bank_nodes(None)
+
+
+def test_host_numa_interleave_is_a_noop_without_nodes():
+    from freetoken.moe import host_numa
+
+    host_numa.set_bank_nodes(None)
+    host_numa.interleave(0, 4096)  # must not touch the address
+    assert host_numa.bank_nodes() is None

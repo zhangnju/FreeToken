@@ -280,3 +280,76 @@ def test_offload_prefill_overlap_matches_reference(M, tp1):
     )
     max_diff = (out_overlap - out_ref).abs().max().item()
     assert torch.equal(out_overlap, out_ref), f"overlap prefill differs; max_diff={max_diff}"
+
+
+# ── TP: the intermediate width is split in whole 32-value blocks ─────────────
+
+
+@pytest.mark.parametrize("intermediate", [2880, 1536, 96])
+@pytest.mark.parametrize("tp", [1, 2, 3, 4, 6, 8])
+def test_mxfp4_bank_width_matches_the_loader_split(intermediate, tp):
+    from freetoken.layers.quantization.moe.mxfp4 import padded_local_intermediate
+    from freetoken.models.gpt_oss.weight import local_mxfp4_intermediate_range
+
+    local = padded_local_intermediate(intermediate, tp)
+    assert local % 32 == 0
+    assert local == local_mxfp4_intermediate_range(intermediate, rank=0, world_size=tp)[2]
+    assert local * tp >= intermediate  # ranks past the end hold only padding
+
+
+def _write_gpt_oss_experts(path, layers, experts, hidden, inter):
+    import json
+
+    from safetensors.torch import save_file
+
+    torch.manual_seed(3)
+    tensors = {}
+    for layer in range(layers):
+        pre = f"model.layers.{layer}.mlp.experts."
+        tensors[pre + "gate_up_proj_blocks"] = torch.randint(0, 256, (experts, 2 * inter, hidden // 32, 16), dtype=torch.uint8)
+        tensors[pre + "gate_up_proj_scales"] = torch.randint(100, 130, (experts, 2 * inter, hidden // 32), dtype=torch.uint8)
+        tensors[pre + "gate_up_proj_bias"] = torch.randn(experts, 2 * inter, dtype=torch.bfloat16)
+        tensors[pre + "down_proj_blocks"] = torch.randint(0, 256, (experts, hidden, inter // 32, 16), dtype=torch.uint8)
+        tensors[pre + "down_proj_scales"] = torch.randint(100, 130, (experts, hidden, inter // 32), dtype=torch.uint8)
+        tensors[pre + "down_proj_bias"] = torch.randn(experts, hidden, dtype=torch.bfloat16)
+    save_file(tensors, str(path / "model-00001.safetensors"))
+    (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: "model-00001.safetensors" for k in tensors}}))
+    return tensors
+
+
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_expert_pieces_pad_the_last_rank_to_the_block_aligned_width(tmp_path, monkeypatch, parallel, world):
+    """I=96 is 3 blocks: over 2 ranks the second holds one real block plus one of zeros, over 4 ranks the last holds only zeros."""
+    from types import SimpleNamespace
+
+    import freetoken.models.gpt_oss.weight as gpt_weight
+    from freetoken.distributed import DistributedInfo
+    from freetoken.layers.quantization import QuantKind
+    from freetoken.models.gpt_oss.weight import iter_expert_pieces, local_mxfp4_intermediate_range
+
+    layers, experts, hidden, inter = 2, 3, 64, 96
+    src = _write_gpt_oss_experts(tmp_path, layers, experts, hidden, inter)
+    config = SimpleNamespace(moe_weight_format="mxfp4", num_layers=layers, num_experts=experts, moe_intermediate_size=inter)
+    local = local_mxfp4_intermediate_range(inter, rank=0, world_size=world)[2]
+    assert local == (64 if world == 2 else 32)
+    for rank in range(world):
+        monkeypatch.setattr(gpt_weight, "get_tp_info", lambda rank=rank: DistributedInfo(rank=rank, size=world))
+        seen = 0
+        for layer, _, _, piece in iter_expert_pieces(str(tmp_path), config, QuantKind.MXFP4, parallel=parallel, workers=2, chunk=1 << 16):
+            pre = f"model.layers.{layer}.mlp.experts."
+            assert piece["gate_up"].shape == (experts, 2 * local, hidden // 32, 16)
+            assert piece["gate_up_scale"].shape == (experts, 2 * local, hidden // 32)
+            assert piece["gate_up_bias"].shape == (experts, 2 * local)
+            assert piece["down"].shape == (experts, hidden, local // 32, 16)
+            assert piece["down_scale"].shape == (experts, hidden, local // 32)
+            lo, hi = rank * local, min((rank + 1) * local, inter)
+            real = max(hi - lo, 0)
+            assert torch.equal(piece["gate_up"][:, : 2 * real], src[pre + "gate_up_proj_blocks"][:, 2 * lo : 2 * lo + 2 * real])
+            assert torch.equal(piece["down_scale"][:, :, : real // 32], src[pre + "down_proj_scales"][:, :, lo // 32 : lo // 32 + real // 32])
+            for name in ("gate_up", "gate_up_scale", "gate_up_bias"):
+                assert not piece[name][:, 2 * real :].any(), f"{name} padding must be zero"
+            for name in ("down", "down_scale"):
+                assert not piece[name][:, :, real // 32 :].any(), f"{name} padding must be zero"
+            seen += 1
+        assert seen == layers

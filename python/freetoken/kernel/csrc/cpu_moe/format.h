@@ -100,6 +100,13 @@ inline void gated_rows(const MoeParams& p, int i0, int i1, float w_in, bf16_t* g
   }
 }
 
+// Slice g of `groups` of `kpairs` packed-K rows (two K per row), in whole scale rows of 16 pairs.
+inline void k_slice(int kpairs, int g, int groups, int& k0, int& k1) {
+  const int64_t scale_rows = kpairs / 16;
+  k0 = static_cast<int>(g * scale_rows / groups) * 16;
+  k1 = static_cast<int>((g + 1) * scale_rows / groups) * 16;
+}
+
 // One expert weight format: its kernels, its activation layout and the scratch for it.
 // The executor owns the threads and the work split.
 // Scratch is sized once from max_tokens; gate_up, down and prep_inter run on the worker threads, prep_input before they wake.
@@ -123,6 +130,21 @@ class MoeFormat {
   virtual void down(int layer, int h0, int h1, const DownRoute* routes, int n, float* out) const = 0;
   // Round each router-weighted down output to bf16 before the sum over routes.
   virtual bool rounds_routes() const { return false; }
+
+  // K-split kernels, for layouts whose output columns are not contiguous in memory (mxfp4: N innermost) so a NUMA group
+  // can only own a slice of the contraction. Group g of G reads slice g of K; the executor adds the groups' fp32 partials.
+  // The slices are whole scale rows, see k_slice.
+  virtual bool splits_k() const { return false; }
+  // Partial gate and up dots of columns for intermediate rows [i0, i1): out[c], c < 2 * (i1 - i0), in the bank's column order.
+  virtual void gate_up_partial(int /*layer*/, int /*e*/, int /*i0*/, int /*i1*/, const bf16_t* /*x*/, int /*g*/, int /*groups*/,
+                               float* /*out*/) const {}
+  // Bias, clamp and activation on the summed dots, writing g[i] for i in [i0, i1).
+  virtual void gate_up_finish(int /*layer*/, int /*e*/, int /*i0*/, int /*i1*/, const float* /*sum*/, bf16_t* /*g*/) const {}
+  // Partial down output of group g's slice of the intermediate rows, laid out like `down`'s out.
+  virtual void down_partial(int /*layer*/, int /*h0*/, int /*h1*/, const DownRoute* /*routes*/, int /*n*/, int /*g*/, int /*groups*/,
+                            float* /*out*/) const {}
+  // Adds what a route's down output carries besides the dot (a bias) to the summed partials.
+  virtual void down_finish(int /*layer*/, int /*h0*/, int /*h1*/, const DownRoute* /*routes*/, int /*n*/, float* /*out*/) const {}
 
  protected:
   const MoeParams& p;

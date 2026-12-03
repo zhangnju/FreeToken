@@ -60,6 +60,22 @@ class PyNCCLDistributedImpl(DistributedImpl):
         return result
 
 
+@dataclass
+class CustomARDistributedImpl(DistributedImpl):
+    """Tiny messages go through the one-shot peer-to-peer all-reduce, everything else through the communicator below it."""
+
+    custom: "object"
+    fallback: DistributedImpl
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        if self.custom.eligible(x):
+            return self.custom.all_reduce(x)
+        return self.fallback.all_reduce(x)
+
+    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fallback.all_gather(x)
+
+
 class DistributedCommunicator:
     plugins: List[DistributedImpl] = [TorchDistributedImpl()]
 
@@ -88,6 +104,12 @@ def enable_pynccl_distributed(
     )
 
     DistributedCommunicator.plugins.append(PyNCCLDistributedImpl(comm))
+
+    from .custom_ar import maybe_create
+
+    custom = maybe_create(tp_info.rank, tp_info.size, tp_cpu_group)  # FREETOKEN_CUSTOM_AR=1
+    if custom is not None:
+        DistributedCommunicator.plugins.append(CustomARDistributedImpl(custom, DistributedCommunicator.plugins[-1]))
 
 
 def destroy_distributed() -> None:

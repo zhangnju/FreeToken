@@ -134,6 +134,22 @@ def is_resident(layer: Any) -> bool:
     return layer.quant_method.cfg.strategy == "resident"
 
 
+def rank_gate_up(piece: torch.Tensor, cfg: MoEConfig) -> torch.Tensor:
+    """This rank's rows of a ``[e, 2*I, ...]`` gate|up piece: its slice of gate, then the same slice of up."""
+    i, w, r = cfg.intermediate, cfg.local_intermediate, cfg.tp_rank
+    if cfg.tp_size == 1 or piece.shape[1] == 2 * w:  # unsharded, or the reader already kept only this rank's rows
+        return piece
+    return torch.cat([piece[:, r * w:(r + 1) * w], piece[:, i + r * w:i + (r + 1) * w]], dim=1)
+
+
+def rank_k(piece: torch.Tensor, cfg: MoEConfig, per_col: int) -> torch.Tensor:
+    """This rank's slice of a down piece along K (the intermediate), ``per_col`` K values per stored column."""
+    if cfg.tp_size == 1:
+        return piece
+    w = cfg.local_intermediate // per_col
+    return piece[..., cfg.tp_rank * w:(cfg.tp_rank + 1) * w]
+
+
 class MoEKernel(ABC):
     """One backend for one expert kind: bank layout, packing from checkpoint pieces, and the fused forward."""
 

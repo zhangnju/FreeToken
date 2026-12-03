@@ -39,6 +39,16 @@ def local_mxfp4_intermediate_range(
     return start, end, local_intermediate
 
 
+def _zero_pad_dim(value: torch.Tensor, dim: int, size: int) -> torch.Tensor:
+    """``value`` with zeros appended along ``dim`` up to ``size`` (unchanged when it already has it)."""
+    short = size - value.shape[dim]
+    if short <= 0:
+        return value
+    pad_shape = list(value.shape)
+    pad_shape[dim] = short
+    return torch.cat([value, value.new_zeros(pad_shape)], dim=dim)
+
+
 def _shard_dim(value: torch.Tensor, dim: int, start: int, end: int) -> torch.Tensor:
     slices = [slice(None)] * value.ndim
     slices[dim] = slice(start, end)
@@ -298,6 +308,14 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, parallel: bo
     tp_info = get_tp_info()
     slices = _source_slices(config, tp_info)
     num_layers, num_experts = config.num_layers, config.num_experts
+    local_inter = local_mxfp4_intermediate_range(
+        config.moe_intermediate_size, rank=tp_info.rank, world_size=tp_info.size
+    )[2]
+    # (dim, padded size) per piece role: gate_up rows hold 2 * I, the down blocks hold I / 32
+    padded = {
+        "gate_up": (1, 2 * local_inter), "gate_up_scale": (1, 2 * local_inter), "gate_up_bias": (1, 2 * local_inter),
+        "down": (2, local_inter // 32), "down_scale": (2, local_inter // 32),
+    }
 
     def _is_expert(name: str) -> bool:
         info = _expert_layer_and_name(name)
@@ -329,6 +347,8 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, parallel: bo
         for name, tensor in _tensors():
             layer_id, source = _expert_layer_and_name(name)
             role = slices[source][0]
+            if role in padded:
+                tensor = _zero_pad_dim(tensor, *padded[role])
             if role == "down_bias" and tp_info.rank != 0:
                 tensor = torch.zeros_like(tensor)  # the TP reduction adds the bias once, on rank 0
             piece = pending.setdefault(layer_id, {})

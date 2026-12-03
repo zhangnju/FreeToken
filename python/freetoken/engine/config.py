@@ -74,6 +74,26 @@ class EngineConfig:
     # misses so the PCIe fetch and the CPU compute finish together (perfect overlap);
     # falls back to a fixed cap of 1 without a usable `ft bench bw` profile.
     moe_hybrid_max_fetch: int = -1
+    # Hybrid MoE backend: "static" keeps the fetch cap/fraction above; "adaptive" profiles a
+    # cost table and re-picks the fetch fraction per decode batch size from sampled routing
+    # (every moe_policy_interval decode steps, over a window of moe_policy_window samples).
+    # Offload-family MoE: NUMA nodes the host expert banks are interleaved over. "auto" (default)
+    # picks the nodes with enough free memory and does nothing on a single-node host, "off" leaves
+    # the pages where the loader touches them (usually next to the GPU), or give a node list such
+    # as "0,1,2,5". CPU expert compute and the PCIe gather are both bound by the memory channels
+    # the banks sit on, so spreading them over more nodes speeds both up on multi-node hosts.
+    moe_host_numa: str = "auto"
+    # Hybrid/CPU MoE: "numa" splits the CPU pool into one group per NUMA node of its cores. Group g owns the g-th slice of
+    # rows of every expert (intermediate rows of gate_up, output rows of down): those pages sit on its node and its threads
+    # run those blocks first (others help once idle), so reads stay node-local and the groups have equal work. bf16 banks
+    # only; other formats keep the interleave. "off" keeps one pool over interleaved banks.
+    moe_cpu_shard: str = "off"
+    moe_hybrid_policy: str = "static"
+    moe_policy_interval: int = 16
+    moe_policy_window: int = 8
+    # Adaptive policy: prefill chunks of up to this many tokens may run as hybrid decode (CPU computes the missed
+    # experts) when the profile says that beats streaming whole layers over PCIe. 0 = always stream.
+    moe_prefill_hybrid_max_tokens: int = 512
     cuda_graph_bs: List[int] | None = None
     cuda_graph_max_bs: int | None = None
     page_size: int = 1

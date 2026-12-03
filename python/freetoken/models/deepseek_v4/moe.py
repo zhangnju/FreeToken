@@ -3,15 +3,22 @@ experts (GPU slot-cache / cpu / hybrid decode paths)."""
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
+from freetoken.distributed import DistributedCommunicator, get_tp_info
 from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
+from freetoken.kernel.triton.dsv4.router import router_select
 from freetoken.kernel.triton.dsv4.swiglu import fused_swiglu
 from freetoken.layers import BaseOP, LinearColParallelMerged, LinearRowParallel, OffloadMoELayer
 from freetoken.mm import MM_PAD_SHIFT_VALUE
 
 from .args import DeepseekV4Args
+
+ROUTER_FUSED_MAX_ROWS = 64  # decode-sized batches take the one-launch router; prefill keeps the torch expression
+_FUSED_GATE = os.environ.get("FREETOKEN_FUSED_GATE", "1") != "0"
 
 
 class Gate(BaseOP):
@@ -40,6 +47,13 @@ class Gate(BaseOP):
 
     def forward(self, x: torch.Tensor, input_ids: torch.Tensor):
         scores = bf16_linear_fp32(x, self.weight)
+        if _FUSED_GATE and not self.hash and self.bias_vl is None and scores.is_cuda and 0 < scores.shape[0] <= ROUTER_FUSED_MAX_ROWS:
+            # activation + selection bias + top-k + normalization + route scale in one launch (the torch expression below is ~8 for
+            # a few hundred floats each); ids come back int32 in a fresh tensor, which the routed experts take as-is
+            return router_select(
+                scores, self.bias, self.topk, score_func=self.score_func, normalize=self.score_func != "softmax",
+                route_scale=self.route_scale,
+            )
         if self.score_func == "softmax":
             scores = scores.softmax(dim=-1)
         elif self.score_func == "sigmoid":
@@ -78,9 +92,9 @@ class Expert(BaseOP):
         self.w3 = LinearColParallelMerged(dim, [inter_dim], has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w3")
         self.swiglu_limit = swiglu_limit
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, reduce: bool = True) -> torch.Tensor:
         h = fused_swiglu(self.w1.forward(x), self.w3.forward(x), self.swiglu_limit, x.dtype)
-        return self.w2.forward(h)
+        return self.w2.forward(h, reduce=reduce)
 
 
 class DSV4OffloadMoELayer(OffloadMoELayer):
@@ -150,6 +164,9 @@ class MoE(BaseOP):
         self.gate = Gate(layer_id, args)
         self.shared_experts = Expert(args.dim, args.moe_inter_dim, args.swiglu_limit, quant_config=quant_config, prefix=f"{prefix}.shared_experts")
         self.experts = DSV4OffloadMoELayer(layer_id, args, strategy=strategy, decode_target=decode_target, quant_config=quant_config, prefix=f"{prefix}.experts")
+        # Under TP both the shared expert's w2 and the routed experts end in a partial sum: add them, reduce once.
+        self._comm = DistributedCommunicator()
+        self._tp_size = get_tp_info().size
 
     def forward(self, x: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
         shape = x.size()
@@ -158,10 +175,13 @@ class MoE(BaseOP):
         # Shared expert enqueued before routed_forward: hybrid decode blocks on the
         # CPU pool inside routed_forward, so this GEMM must already be on the stream
         # to overlap the CPU overflow compute.
-        shared = self.shared_experts.forward(x)
+        shared = self.shared_experts.forward(x, reduce=False)
         # routed_forward may mutate the ids in place (offload decode slot remap);
         # indices.to(int32) always copies (int64 source), so no clone needed here.
         routed = self.experts.routed_forward(
-            x, weights.float().contiguous(), indices.to(torch.int32).contiguous()
+            x, weights.float().contiguous(), (indices if indices.dtype == torch.int32 else indices.to(torch.int32)).contiguous(), reduce=False
         )
-        return (routed + shared).view(shape)
+        out = routed + shared
+        if self._tp_size > 1:
+            out = self._comm.all_reduce(out)
+        return out.view(shape)

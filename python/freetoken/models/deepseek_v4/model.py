@@ -22,11 +22,15 @@ activation quant + Hadamard rotation re-introduced; see ``ops.py`` / the dsv4 ke
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.kernel.triton.dsv4.hc import hc_post_combine, hc_pre_combine
+from freetoken.kernel.triton.dsv4.hc import (
+    HC_MIX_MAX_ROWS, hc_mix, hc_partials, hc_post_combine, hc_post_partial, hc_pre_combine, hc_pre_fused, hc_pre_norm,
+)
 from freetoken.kernel.triton.dsv4.sinkhorn import hc_split_sinkhorn
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, RMSNorm, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
@@ -36,11 +40,23 @@ from .attention import Attention
 from .moe import MoE
 from .vision import COMPRESS_PAD_TO, DSV4Vision
 
+_FUSED_HC = os.environ.get("FREETOKEN_FUSED_HC", "1") != "0"
+_FUSED_HC_CHAIN = os.environ.get("FREETOKEN_FUSED_HC_CHAIN", "0") == "1"  # hc_post + next hc_pre partials, and hc_pre + sublayer norm, one launch each
+
 # Re-exports: keep every class/helper previously defined here importable from .model
 # (external import stability; the moved definitions live in their own modules).
 from .compress import Compressor, Indexer  # noqa: F401
 from .layers import get_compress_topk_idxs, get_window_topk_idxs  # noqa: F401
 from .moe import Expert, Gate  # noqa: F401
+
+
+def _mix(xf: torch.Tensor, fn: torch.Tensor, eps: float) -> torch.Tensor:
+    """Hyper-connection mixes ``(xf @ fn.T) * rsqrt(mean(xf**2) + eps)``; ``xf`` [B,S,K] fp32 -> [B,S,N]."""
+    rows = xf.shape[0] * xf.shape[1]
+    if xf.is_cuda and rows <= HC_MIX_MAX_ROWS:
+        return hc_mix(xf.view(rows, -1), fn, eps).view(*xf.shape[:2], -1)
+    rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
+    return F.linear(xf, fn) * rsqrt
 
 
 class Block(BaseOP):
@@ -68,9 +84,16 @@ class Block(BaseOP):
 
     def hc_pre(self, x, hc_fn, hc_scale, hc_base):
         shape, dtype = x.size(), x.dtype
+        rows = shape[0] * shape[1]
+        if _FUSED_HC and x.is_cuda and rows <= HC_MIX_MAX_ROWS and x.is_contiguous() and hc_fn.dtype == torch.float32:
+            # decode: two launches (split-K partials; reduce + Sinkhorn + stream sum), reading the residual stream as stored
+            y, post, comb = hc_pre_fused(
+                x.view(rows, self.hc_mult, self.dim), hc_fn, hc_scale.float().contiguous(), hc_base.float().contiguous(),
+                self.norm_eps, self.hc_sinkhorn_iters, self.hc_eps,
+            )
+            return y.view(*shape[:2], self.dim), post, comb
         xf = x.flatten(2).float()
-        rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(xf, hc_fn) * rsqrt
+        mixes = _mix(xf, hc_fn, self.norm_eps)
         pre, post, comb = hc_split_sinkhorn(
             mixes.view(-1, mixes.size(-1)), hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.hc_eps
         )
@@ -124,6 +147,30 @@ class Block(BaseOP):
         return x
 
 
+    def decode_step_chain(self, x, carry, next_fn, pos, rows, cmp_stage_cap, input_ids, wctx):
+        """The decode block with its hyper-connection plumbing fused: per sublayer one ``hc_pre`` finish that also applies the sublayer's RMSNorm
+        (``hc_pre_norm``), and one ``hc_post`` that also emits the split-K mix partials the NEXT ``hc_pre`` needs (``hc_post_partial``; the first
+        block's come from ``carry``). ``next_fn``: the next block's ``hc_attn_fn`` (None after the last block). Returns ``(x, carry)``."""
+        B, hc, D = x.shape[0], self.hc_mult, self.dim
+        xr = x.view(B, hc, D)
+        part, sq = carry
+        y, post, comb = hc_pre_norm(
+            xr, part, sq, self.hc_attn_scale, self.hc_attn_base, self.attn_norm.weight, self.norm_eps, self.hc_sinkhorn_iters, self.hc_eps,
+            self.attn_norm.eps,
+        )
+        a = self.attn.decode_step(y.view(B, 1, D), pos, rows, cmp_stage_cap, wctx)
+        x2, part2, sq2 = hc_post_partial(a.reshape(B, D), xr, post, comb, self.hc_ffn_fn)
+        y, post, comb = hc_pre_norm(
+            x2, part2, sq2, self.hc_ffn_scale, self.hc_ffn_base, self.ffn_norm.weight, self.norm_eps, self.hc_sinkhorn_iters, self.hc_eps,
+            self.ffn_norm.eps,
+        )
+        f = self.ffn.forward(y.view(B, 1, D), input_ids)
+        if next_fn is None:
+            return hc_post_combine(f.reshape(B, D), x2, post, comb).view(B, 1, hc, D), None
+        x3, part3, sq3 = hc_post_partial(f.reshape(B, D), x2, post, comb, next_fn)
+        return x3.view(B, 1, hc, D), (part3, sq3)
+
+
 class Transformer(BaseOP):
     def __init__(self, args: DeepseekV4Args, quant_config=None, *, strategy: str = "offload", decode_target: str = "gpu", prefix: str = ""):
         self.args = args
@@ -147,8 +194,7 @@ class Transformer(BaseOP):
         shape, dtype = x.size(), x.dtype
         dim = self.args.dim
         xf = x.flatten(2).float()
-        rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(xf, self.hc_head_fn) * rsqrt
+        mixes = _mix(xf, self.hc_head_fn, self.norm_eps)
         pre = torch.sigmoid(mixes * self.hc_head_scale + self.hc_head_base) + self.hc_eps
         M = shape[0] * shape[1]
         return hc_pre_combine(xf.view(M, self.hc_mult, dim), pre.view(M, self.hc_mult), dtype).view(*shape[:2], dim)
@@ -200,8 +246,15 @@ class Transformer(BaseOP):
         # into every layer. They read only the shared snapshot / positions, so they are identical
         # across layers.
         wctx = get_global_ctx().batch.attn_metadata.window_ctx(pos, rows)
-        for layer in self.layers.op_list:
-            h = layer.decode_step(h, pos, rows, cmp_stage_cap, input_ids, wctx)
+        layers = self.layers.op_list
+        if _FUSED_HC_CHAIN and h.is_cuda and B <= HC_MIX_MAX_ROWS and h.is_contiguous() and layers[0].hc_attn_fn.dtype == torch.float32:
+            carry = hc_partials(h.view(B, self.hc_mult, self.args.dim), layers[0].hc_attn_fn)
+            for i, layer in enumerate(layers):
+                nxt = layers[i + 1].hc_attn_fn if i + 1 < len(layers) else None
+                h, carry = layer.decode_step_chain(h, carry, nxt, pos, rows, cmp_stage_cap, input_ids, wctx)
+        else:
+            for layer in layers:
+                h = layer.decode_step(h, pos, rows, cmp_stage_cap, input_ids, wctx)
         h = self.hc_head(h)
         h = self.norm.forward(h)
         return self.head.forward(h[:, -1])
@@ -298,3 +351,6 @@ class DeepseekV4ForCausalLM(BaseLLMModel):
 
 
 __all__ = ["Transformer", "DeepseekV4ForCausalLM"]
+
+if __import__("os").environ.get("FREETOKEN_MODULE_TIMING") or __import__("os").environ.get("FREETOKEN_ENGINE_TIMING"):
+    from . import module_timing  # noqa: F401,E402  (diagnostic: per-module decode GPU time)

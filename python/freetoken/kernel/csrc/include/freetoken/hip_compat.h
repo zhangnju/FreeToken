@@ -153,6 +153,14 @@
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #endif
 
+#ifndef cudaMemcpyAsync
+#define cudaMemcpyAsync hipMemcpyAsync
+#endif
+
+#ifndef cudaMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#endif
+
 #ifndef CUDART_CB
 #define CUDART_CB
 #endif

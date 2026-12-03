@@ -245,17 +245,21 @@ def iter_weights(
 
     Block-fp8 and NVFP4 experts always come from the expert-bank reader.
     """
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen3_5_moe weight loading supports TP=1 only")
     hf_config = cached_load_hf_config(model_path)
     config = parse_config(hf_config)
     stacked = include_moe_experts and config.is_moe and config.expert_quant == "none"
+    if stacked and get_tp_info().size > 1:
+        raise NotImplementedError("qwen3_5_moe bf16 stacked experts support TP=1 only")
     if include_non_moe or stacked:
+        from .tp_shard import DenseSharder
+
         reader = _DenseReader(get_quant_config(), get_model_spec(hf_config.architectures[0])) if include_non_moe else None
-        yield from _iter_shards(model_path, device, reader, stacked=stacked, include_vision=include_vision)
+        tp = get_tp_info()
+        shard = DenseSharder.from_hf(hf_config, tp.rank, tp.size)
+        yield from _iter_shards(model_path, device, reader, stacked=stacked, include_vision=include_vision, shard=shard)
 
 
-def _iter_shards(model_path: str, device: torch.device, reader: _DenseReader | None, *, stacked: bool, include_vision: bool):
+def _iter_shards(model_path: str, device: torch.device, reader: _DenseReader | None, *, stacked: bool, include_vision: bool, shard=None):
     for file in tqdm(iter_weight_files(model_path), desc="Loading weights", disable=not get_tp_info().is_primary()):
         with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
             for raw_name in f.keys():
@@ -271,6 +275,8 @@ def _iter_shards(model_path: str, device: torch.device, reader: _DenseReader | N
                 if reader is None:
                     continue
                 tensor = f.get_tensor(raw_name)
+                if shard is not None:
+                    tensor = shard(name, tensor)
                 emitted = reader.add(name, tensor)
                 if emitted is not None:
                     yield from emitted

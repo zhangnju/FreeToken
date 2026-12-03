@@ -65,6 +65,8 @@ ft serve --model ... --gpu 1             # by nvidia-smi index -- the 5090
 ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefix is enough)
 ```
 
+With `--tensor-parallel-size` above 1, `ft serve` warns when the GPUs of one group sit on different CPU sockets (read from sysfs; the warning is skipped where the topology is unknown). On PCIe-only hosts those collectives cross the inter-socket link and were measured 5-10x slower than within one socket, so pick GPUs of one socket.
+
 ### KV cache & memory
 
 | Flag | Default | Meaning |
@@ -90,6 +92,8 @@ See [models.md](models.md#moe-strategies) for what each strategy does.
 | `--kv-reserve-tokens` | 8192 | KV token floor reserved before `--moe-cache-auto` fills experts |
 | `--moe-cpu-threads` | physical cores | CPU worker threads for the cpu/hybrid executor |
 | `--moe-cpu-layers` | all on GPU | With `offload`: which MoE layers decode on CPU (`3,7,11`, a count, a fraction, or `auto`). `auto` is for Windows/WSL only, where CUDA pinned memory is capped; every value needs an expert format the CPU executor serves (bf16, fp8_block, nvfp4, mxfp4) |
+| `--moe-host-numa` | auto | NUMA placement of the host expert banks: `auto` interleaves them over the nodes with enough free memory (no effect on a single-node host), `off` keeps the loader's placement, or a node list such as `0,1,2,5`. Offload family only |
+| `--moe-cpu-shard` | off | CPU MoE pool layout (hybrid/cpu): `numa` makes one thread group per NUMA node of the pool's cores, `numa:N` N groups of neighbouring nodes. Group g owns the g-th slice of rows of every expert (of K for mxfp4), placed on its nodes and run by its threads first (idle groups help). More groups make the CPU kernel faster and PCIe fetches slower; needs a pool spanning two or more nodes and a high `vm.max_map_count` |
 | `--moe-hybrid-max-fetch` | auto | With `hybrid`: max experts fetched over PCIe per layer per step; rest computed on CPU |
 | `--moe-prefill-hit-d2d` | off | Prefill: copy cache-hit experts device-side, stream only misses (CUDA >= 13) |
 | `--disable-moe-prefill-overlap` | overlap on | Disable the two-buffer prefill copy overlap |
